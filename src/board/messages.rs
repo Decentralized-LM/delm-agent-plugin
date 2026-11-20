@@ -322,8 +322,8 @@ impl Board {
     }
 
     /// The files of a publication that `worker` has not imported in any
-    /// version and that differ from the starting project. A deleted file is
-    /// marked.
+    /// version and that differ from the starting project, whose version the
+    /// publication recorded as `base`. A deleted file is marked.
     fn unimported(&self, worker: usize, files: &[Value]) -> Result<Vec<String>> {
         let mut paths = Vec::new();
         for file in files {
@@ -332,7 +332,8 @@ impl Board {
                 continue;
             }
             let published: Option<FileVersion> = serde_json::from_value(file["result"].clone())?;
-            if published == self.baseline.version(path)? {
+            let starting: Option<FileVersion> = serde_json::from_value(file["base"].clone())?;
+            if published == starting {
                 continue;
             }
             paths.push(match published {
