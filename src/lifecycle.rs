@@ -745,7 +745,9 @@ fn explicit_task(prompt: &str) -> Option<&str> {
         return None;
     }
     let task = tail.trim_start();
-    (!task.is_empty()).then_some(task)
+    // The capture keeps the text as typed. The mode flag alone is not a task.
+    let (_, request) = crate::mode::Mode::split(task);
+    (!request.is_empty()).then_some(task)
 }
 
 fn capture_context(capture: &CapturedInvocation, executable: &Path) -> Value {
@@ -1056,6 +1058,28 @@ pub fn validate_hook_listing(listing: &Value, executable: &Path) -> Result<()> {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    #[test]
+    fn an_invocation_needs_a_task_and_keeps_its_text_as_typed() {
+        assert_eq!(
+            explicit_task("$delm:run build a parser"),
+            Some("build a parser")
+        );
+        assert_eq!(
+            explicit_task("$delm:run --classic build a parser"),
+            Some("--classic build a parser")
+        );
+        for prompt in [
+            "$delm:run",
+            "$delm:run   ",
+            "$delm:run --classic",
+            "$delm:run --classic  ",
+            "$delm:runner x",
+            "run $delm:run x",
+        ] {
+            assert_eq!(explicit_task(prompt), None, "{prompt}");
+        }
+    }
     use serde_json::json;
 
     pub(crate) fn input(event: &str, session: &str, turn: &str) -> HookInput {

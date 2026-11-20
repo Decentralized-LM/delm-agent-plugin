@@ -24,7 +24,7 @@ PACKAGE_FILES = (
 CLAUDE_PACKAGE_FILES = (
     ".claude-plugin/plugin.json", ".mcp.json", "skills/run/SKILL.md", "hooks/hooks.json",
     "hooks/delm.js", "hooks/protocol.js", "hooks/board-view.js", "hooks/board-render.js",
-    "hooks/worker.md", "LICENSE", "NOTICE", DEPENDENCY_NOTICES,
+    "hooks/worker.md", "hooks/worker-classic.md", "LICENSE", "NOTICE", DEPENDENCY_NOTICES,
 )
 PI_PACKAGE_FILES = (
     "package.json", "README.md", "extensions/delm.ts", "extensions/delm-worker.ts",
@@ -36,10 +36,12 @@ PUBLISHED_NAMES = {"codex": "plugin", "claude": "plugin-claude", "pi": "plugin-p
 
 
 def package_source(source, name, host):
-    if host == "claude" and name == "hooks/worker.md":
-        return source / "plugin/worker.md"
+    # plugin/worker.md is the SpecLM policy and plugin/worker-classic.md the
+    # classic one. Claude Code ships both; Pi runs classic DeLM only.
+    if host == "claude" and name in {"hooks/worker.md", "hooks/worker-classic.md"}:
+        return source / "plugin" / Path(name).name
     if host == "pi" and name == "worker.md":
-        return source / "plugin/worker.md"
+        return source / "plugin/worker-classic.md"
     if host in {"claude", "pi"} and name not in {"LICENSE", "NOTICE", DEPENDENCY_NOTICES}:
         return source / f"hosts/{host}" / name
     return source / name

@@ -780,6 +780,73 @@ fn changed_fresh_chatgpt_workspace_is_rejected_before_any_worker_turn() {
     fixture.assert_original();
 }
 
+/// Worker 1 creates a task; worker 2 then finishes a tool call. Returns the
+/// steers the native host received before the result was ready.
+fn steers_after_a_peer_creates_a_task(mode: &str) -> Vec<Value> {
+    let fixture = Fixture::new("board_messages");
+    let mut request = fixture.request(30);
+    request["mode"] = json!(mode);
+    let mut session = fixture.launch(request);
+    let ready = session.until(|event| event["type"] == "ready");
+    let steers = fixture.requests("turn/steer");
+    session.accept(&ready);
+    let result = session.finish();
+    assert_eq!(result["type"], "result", "{:?}", session.events);
+    fixture.assert_workspaces_removed(&result);
+    fixture.assert_hosts_stopped();
+    steers
+}
+
+#[test]
+fn speclm_steers_board_messages_to_a_worker_after_its_tool_call() {
+    let steers = steers_after_a_peer_creates_a_task("speclm");
+    assert_eq!(steers.len(), 1, "{steers:?}");
+    assert_eq!(steers[0]["params"]["threadId"], "thread-2");
+    let text = steers[0]["params"]["input"][0]["text"].as_str().unwrap();
+    assert!(
+        text.starts_with(
+            "Automatic delivery from the DeLM board. This is not a user request.\n\
+             DeLM board messages for worker 2 (1):\n\
+             1. New task #1 \"Fixture task\" (available, task_id "
+        ),
+        "{text}"
+    );
+    assert!(text.ends_with("): Shared fixture work"), "{text}");
+}
+
+#[test]
+fn speclm_resumes_a_waiting_worker_with_its_board_messages() {
+    let fixture = Fixture::new("board_messages_wake");
+    let mut request = fixture.request(30);
+    request["mode"] = json!("speclm");
+    let mut session = fixture.launch(request);
+    let ready = session.until(|event| event["type"] == "ready");
+    // Worker 2 waited for a task that is not done. The board's message about
+    // that task resumes it, and the message arrives with the new turn.
+    let turns = fixture.requests("turn/start");
+    assert_eq!(turns.len(), 3, "{turns:?}");
+    assert_eq!(turns[2]["params"]["threadId"], "thread-2");
+    let text = turns[2]["params"]["input"][0]["text"].as_str().unwrap();
+    assert!(text.starts_with("New shared work is available."), "{text}");
+    assert!(
+        text.contains(
+            "\n\nDeLM board messages for worker 2 (1):\n1. New task #1 \"Fixture task\" (available, task_id "
+        ),
+        "{text}"
+    );
+    assert!(fixture.requests("turn/steer").is_empty());
+    session.accept(&ready);
+    let result = session.finish();
+    assert_eq!(result["type"], "result", "{:?}", session.events);
+    fixture.assert_workspaces_removed(&result);
+    fixture.assert_hosts_stopped();
+}
+
+#[test]
+fn classic_runs_never_steer_board_messages() {
+    assert!(steers_after_a_peer_creates_a_task("classic").is_empty());
+}
+
 #[test]
 fn stale_completion_is_refused_until_the_current_revision_is_declared() {
     let fixture = Fixture::new("stale_revision");

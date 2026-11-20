@@ -813,6 +813,7 @@ mod output;
 mod prepare;
 mod recovery;
 mod result;
+pub(crate) mod text;
 pub(crate) use delivery::deliver_accepted_result_with_validation;
 pub use delivery::{
     DeliveryReport, RecoveryReport, deliver_accepted_result, deliver_result,

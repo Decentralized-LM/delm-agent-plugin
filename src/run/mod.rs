@@ -8,6 +8,7 @@ mod tool_calls;
 
 use crate::{
     board::{Board, WaitCursor},
+    mode::Mode,
     protocol::{Event, HostCommand, StartRequest},
     workers::{RpcClient, text_input, verify_thread_response, worker_config},
     workspace::{self, PreparedWorkspace},
@@ -319,6 +320,7 @@ async fn serve_inner(
             &run_dir,
             &saved.workspace.baseline,
             saved.workspace.workers.clone(),
+            saved.request.mode,
         )?;
         board.set_revision(saved.revision)?;
         Ok((journal, board))
@@ -932,6 +934,18 @@ async fn update_worker(
     start_turn(rpc, worker, revision, &message, attachments, journal, index).await
 }
 
+/// Whether the user's original input carries the classic flag.
+fn typed_classic_flag(native: &[Value]) -> bool {
+    native
+        .iter()
+        .filter_map(|item| item["text"].as_str())
+        .any(|text| {
+            text.trim_start()
+                .strip_prefix("$delm:run")
+                .is_some_and(|arguments| Mode::split(arguments).0 == Mode::Classic)
+        })
+}
+
 fn initial_turn_input(request: &StartRequest, revision: u64) -> (String, Vec<Value>) {
     let mut task = format!(
         "User request (revision {}):\n{}\n\nRelevant context supplied by the parent conversation:\n{}\n\nYour project is the private working directory. Start useful work now.",
@@ -939,9 +953,15 @@ fn initial_turn_input(request: &StartRequest, revision: u64) -> (String, Vec<Val
     );
     let mut initial_inputs = request.attachments.clone();
     if let Some(native) = request.auth_settings["invocation_inputs"].as_array() {
+        // The workers receive the input as typed, flag included.
+        let classic_flag = if typed_classic_flag(native) {
+            " The --classic after $delm:run in that input selects classic DeLM collaboration. It is not part of the request."
+        } else {
+            ""
+        };
         task = format!(
-            "Execute the original user input below (request revision {}). DeLM is already running; do not invoke DeLM again. Use your inherited conversation context and ordinary Codex capabilities. Relevant additional context: {}",
-            revision, request.context
+            "Execute the original user input below (request revision {}). DeLM is already running; do not invoke DeLM again. Use your inherited conversation context and ordinary Codex capabilities.{} Relevant additional context: {}",
+            revision, classic_flag, request.context
         );
         if let Some(original) = request.auth_settings["invocation_task"].as_str()
             && let Some(updates) = request.task.strip_prefix(original)
@@ -1006,12 +1026,12 @@ async fn drive(
             crate::workers::result_policy(&saved.request, &saved.workspace.run_dir)?;
         let instructions = format!(
             "{}\n\nYou are worker {}.\n\nThe original project path is {}. Interpret references beneath that path as the corresponding relative paths in your private working directory; never open the original path.",
-            include_str!("../../plugin/worker.md"),
+            saved.request.mode.worker_policy(),
             index + 1,
             serde_json::to_string(&saved.workspace.original)?
         );
         config["mcp_servers"][format!("delm_coordination_{}", index + 1)] =
-            gateway.config(index)?;
+            gateway.config(index, saved.request.mode)?;
         let result = if saved.workers[index].thread.is_empty() {
             let (method, params) = crate::workers::worker_thread_request(
                 &saved.request,
@@ -1266,6 +1286,13 @@ async fn drive(
                             let _ = id;
                             record_command(&mut saved.workers[index], item, false, None);
                         }
+                        if saved.request.mode == Mode::SpecLm
+                            && !declared_complete(&saved.workers[index])
+                            && is_tool_item(&params["item"])
+                            && params.get("turnId").and_then(Value::as_str) == saved.workers[index].turn.as_deref()
+                        {
+                            deliver_board_messages(rpc, board, &saved.workers[index], index, journal).await?;
+                        }
                     }
                     "turn/completed" => {
                         let turn = params.get("turn").context("Turn result missing")?;
@@ -1456,6 +1483,79 @@ async fn dispatch_tool(
     Ok((success, body))
 }
 
+/// Item types that are tool calls. A worker takes new input after one.
+const TOOL_ITEMS: [&str; 6] = [
+    "commandExecution",
+    "fileChange",
+    "mcpToolCall",
+    "dynamicToolCall",
+    "webSearch",
+    "imageView",
+];
+
+/// A worker that has declared the whole result complete is ending its turn.
+/// New board messages wait, so nothing changes the result it just declared.
+fn declared_complete(worker: &Worker) -> bool {
+    worker
+        .outcome
+        .as_ref()
+        .is_some_and(|outcome| outcome["outcome"] == "complete")
+}
+
+fn is_tool_item(item: &Value) -> bool {
+    item["type"]
+        .as_str()
+        .is_some_and(|kind| TOOL_ITEMS.contains(&kind))
+}
+
+/// Hand a worker its undelivered board messages by steering its active turn.
+/// A refused steer means the turn has ended; the messages stay queued for the
+/// worker's next tool call. Delivery never fails the run: a board error is
+/// recorded and the messages stay queued.
+async fn deliver_board_messages(
+    rpc: &RpcClient,
+    board: &mut Board,
+    worker: &Worker,
+    index: usize,
+    journal: &mut Journal,
+) -> Result<()> {
+    let Some(turn) = worker.turn.as_deref() else {
+        return Ok(());
+    };
+    let delivery = match board.pending_messages(index + 1) {
+        Ok(Some(delivery)) => delivery,
+        Ok(None) => return Ok(()),
+        Err(error) => {
+            return journal.observe(
+                "board_messages",
+                &json!({"worker":index+1,"delivered":false,"error":format!("{error:#}")}),
+            );
+        }
+    };
+    // Steered input reaches the model as user input, so say what it is.
+    let text = format!(
+        "Automatic delivery from the DeLM board. This is not a user request.\n{}",
+        delivery.text
+    );
+    let delivered = rpc
+        .request(
+            "turn/steer",
+            json!({"threadId":worker.thread,"expectedTurnId":turn,"input":[text_input(&text)]}),
+        )
+        .await
+        .is_ok();
+    // If the record cannot be written, the worker may see these messages twice.
+    let recorded = delivered && board.mark_delivered(&delivery).is_ok();
+    journal.observe(
+        "board_messages",
+        &json!({"worker":index+1,"bytes":delivery.text.len(),"delivered":delivered,"recorded":recorded}),
+    )
+}
+
+/// Resume a waiting worker when its dependency is ready, or when the board
+/// has messages for it: a failure its peer reported, a new task, or a new
+/// version of a file it holds. Its messages go with the wake, so it never
+/// waits again without having seen them. Classic boards have no messages.
 async fn wake_waiting(
     saved: &mut Saved,
     rpc: &RpcClient,
@@ -1463,14 +1563,35 @@ async fn wake_waiting(
     journal: &mut Journal,
 ) -> Result<()> {
     for (index, worker) in saved.workers.iter_mut().enumerate() {
-        if worker.waiting
-            && !worker.blocked
-            && worker.turn.is_none()
-            && worker.revision == saved.revision
-            && let Some(cursor) = &worker.wait_cursor
-            && board.wait_ready(cursor)?
+        if !worker.waiting
+            || worker.blocked
+            || worker.turn.is_some()
+            || worker.revision != saved.revision
         {
-            start_turn(rpc,worker,saved.revision,"New shared work is available. Read the board and claim useful ready work or continue your now-unblocked dependency.",&[],journal,index).await?;
+            continue;
+        }
+        let Some(cursor) = &worker.wait_cursor else {
+            continue;
+        };
+        let ready = board.wait_ready(cursor)?;
+        let messages = board.pending_messages(index + 1).ok().flatten();
+        if !ready && messages.is_none() {
+            continue;
+        }
+        let mut text = String::from(
+            "New shared work is available. Read the board and claim useful ready work or continue your now-unblocked dependency.",
+        );
+        if let Some(delivery) = &messages {
+            text.push_str("\n\n");
+            text.push_str(&delivery.text);
+        }
+        start_turn(rpc, worker, saved.revision, &text, &[], journal, index).await?;
+        if let Some(delivery) = &messages {
+            let recorded = board.mark_delivered(delivery).is_ok();
+            journal.observe(
+                "board_messages",
+                &json!({"worker":index+1,"bytes":delivery.text.len(),"delivered":true,"recorded":recorded}),
+            )?;
         }
     }
     Ok(())
@@ -1573,6 +1694,42 @@ mod tests {
         assert_eq!(inputs[1], native[0]);
         assert_eq!(inputs[2], native[1]);
         assert_eq!(inputs[3], native[3]);
+    }
+
+    #[test]
+    fn workers_are_told_what_a_typed_classic_flag_is_and_nothing_otherwise() {
+        let request = |text: &str| -> StartRequest {
+            serde_json::from_value(json!({
+                "project":"/fixture", "task":"Build a parser", "model":"fixture",
+                "auth_home":"/fixture", "host_executable":"/fixture", "policy":{},
+                "auth_settings":{"invocation_inputs":[{"type":"text","text":text}],"invocation_task":"Build a parser"}
+            }))
+            .unwrap()
+        };
+        let note = "The --classic after $delm:run in that input selects classic DeLM collaboration. It is not part of the request.";
+        let (classic, _) = initial_turn_input(&request("$delm:run --classic Build a parser"), 1);
+        assert!(classic.contains(note));
+        for text in [
+            "$delm:run Build a parser",
+            "$delm:run Build a --classic parser",
+        ] {
+            let (task, _) = initial_turn_input(&request(text), 1);
+            assert!(!task.contains("--classic after"), "{text}");
+        }
+    }
+
+    #[test]
+    fn a_worker_that_declared_the_result_complete_is_not_sent_board_messages() {
+        let mut worker = Worker::default();
+        assert!(!declared_complete(&worker));
+        worker.outcome = Some(json!({"outcome":"waiting"}));
+        assert!(!declared_complete(&worker));
+        worker.outcome = Some(json!({"outcome":"complete"}));
+        assert!(declared_complete(&worker));
+        assert!(is_tool_item(&json!({"type":"commandExecution"})));
+        assert!(is_tool_item(&json!({"type":"mcpToolCall"})));
+        assert!(!is_tool_item(&json!({"type":"userMessage"})));
+        assert!(!is_tool_item(&json!({"type":"agentMessage"})));
     }
 
     #[test]

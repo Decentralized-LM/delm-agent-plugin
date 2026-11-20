@@ -2,9 +2,10 @@
 //! Only the authenticated native module may send control operations. MCP calls
 //! consume one-use tickets reserved by that module before native permission UI.
 use crate::{
-    board::{Board, WaitCursor},
+    board::{Board, Delivery, WaitCursor},
     completion::{Completion, validate_evidence},
     evidence::{CommandCompletion, CommandEvidence, FilesystemScope, NativeHost},
+    mode::Mode,
     run::state::{self, Journal, RunLock, atomic_json},
     services::Services,
     supervisor::{ProcessIdentity, ensure_workspace_quiet},
@@ -56,6 +57,7 @@ struct StartedCommand {
 
 struct Ticket {
     worker: usize,
+    call_id: String,
     turn_id: String,
     revision: u64,
     tool: String,
@@ -76,6 +78,7 @@ struct Finalization {
 pub(super) struct Controller {
     _lock: Option<RunLock>,
     host: NativeHost,
+    mode: Mode,
     workspace: PreparedWorkspace,
     session_id: String,
     task: String,
@@ -86,6 +89,8 @@ pub(super) struct Controller {
     workers: [Worker; 2],
     worker_scopes: [Option<Vec<FilesystemScope>>; 2],
     board: Board,
+    /// Board messages handed to each worker's host and not yet confirmed.
+    deliveries: [Option<(u64, Delivery)>; 2],
     services: Services,
     tickets: HashMap<String, Ticket>,
     candidate: Option<(usize, Completion)>,
@@ -105,6 +110,7 @@ pub(super) struct Controller {
 impl Controller {
     pub(super) fn new(
         host: NativeHost,
+        mode: Mode,
         project: &Path,
         session_id: String,
         task: String,
@@ -132,7 +138,7 @@ impl Controller {
         let run_dir = state::create_run()?;
         atomic_json(
             &run_dir.join("claude.json"),
-            &json!({"version":1,"host":host_name(host),"project":project,
+            &json!({"version":1,"host":host_name(host),"mode":mode,"project":project,
             "session_id":session_id,"task":task,"runtime":runtime,"native_host":native_host,"status":"preparing","finished":false}),
         )?;
         let mut preparation_journal = Journal::open(&run_dir)?;
@@ -155,7 +161,7 @@ impl Controller {
                     });
                 atomic_json(
                     &run_dir.join("claude.json"),
-                    &json!({"version":1,"host":host_name(host),"project":project,
+                    &json!({"version":1,"host":host_name(host),"mode":mode,"project":project,
                     "session_id":session_id,"task":task,"runtime":runtime,"native_host":native_host,
                     "status":"preparation_failed","finished":clean,"reason":error.to_string()}),
                 )?;
@@ -164,6 +170,7 @@ impl Controller {
         };
         Self::from_workspace(
             host,
+            mode,
             lock,
             workspace,
             session_id,
@@ -173,8 +180,10 @@ impl Controller {
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn from_workspace(
         host: NativeHost,
+        mode: Mode,
         lock: RunLock,
         workspace: PreparedWorkspace,
         session_id: String,
@@ -185,9 +194,17 @@ impl Controller {
         // Keep the project lock outside fallible construction, including failure
         // recovery. No native identity or launch path has been published yet.
         let saved = serde_json::to_value(&workspace)?;
-        let failure_record = json!({"version":1,"host":host_name(host),"session_id":session_id,"task":task,
+        let failure_record = json!({"version":1,"host":host_name(host),"mode":mode,"session_id":session_id,"task":task,
             "project":workspace.original,"workspace":saved,"runtime":runtime,"native_host":native_host});
-        match Self::assemble(host, workspace, session_id, task, native_host, runtime) {
+        match Self::assemble(
+            host,
+            mode,
+            workspace,
+            session_id,
+            task,
+            native_host,
+            runtime,
+        ) {
             Ok(mut controller) => {
                 controller._lock = Some(lock);
                 Ok(controller)
@@ -221,6 +238,7 @@ impl Controller {
 
     fn assemble(
         host: NativeHost,
+        mode: Mode,
         workspace: PreparedWorkspace,
         session_id: String,
         task: String,
@@ -231,6 +249,7 @@ impl Controller {
             &workspace.run_dir,
             &workspace.baseline,
             workspace.workers.clone(),
+            mode,
         )?;
         // The adapter grants own-workspace board access under the dedicated
         // DeLM MCP tool permission. This is separate from native Read/Edit
@@ -258,6 +277,7 @@ impl Controller {
         let mut result = Self {
             _lock: None,
             host,
+            mode,
             workspace,
             session_id,
             task,
@@ -268,6 +288,7 @@ impl Controller {
             workers,
             worker_scopes: [None, None],
             board,
+            deliveries: [None, None],
             services: Services::default(),
             tickets: HashMap::new(),
             candidate: None,
@@ -330,7 +351,7 @@ impl Controller {
         json!({"run_id":self.workspace.run_dir.file_name().unwrap_or_default().to_string_lossy(),
             "run_dir":self.workspace.run_dir,"session_id":self.session_id,"revision":self.revision,
             "workers":[{"slot":1,"cwd":self.workspace.workers[0]},{"slot":2,"cwd":self.workspace.workers[1]}],
-            "task":self.task,"status":self.status,"finalization":self.finalization})
+            "task":self.task,"mode":self.mode,"status":self.status,"finalization":self.finalization})
     }
 
     pub(super) fn finished(&self) -> bool {
@@ -351,9 +372,8 @@ impl Controller {
             .checked_add(1)
             .context("Native event sequence overflow")?;
         let coordination_worker = if request["op"] == "consume" {
-            request["ticket"]
-                .as_str()
-                .and_then(|ticket| self.tickets.get(ticket))
+            self.reserved(&request)
+                .and_then(|key| self.tickets.get(&key))
                 .map(|ticket| ticket.worker + 1)
         } else {
             None
@@ -407,6 +427,8 @@ impl Controller {
                 Ok(json!({"revoked":self.tickets.remove(text(request,"ticket",128)?).is_some()}))
             }
             "consume" => self.consume(request),
+            "messages" => self.messages(request),
+            "messages_delivered" => self.messages_delivered(request),
             "command_start" => self.command_start(request),
             "command_end" => self.command_end(request),
             "turn_end" => self.turn_end(request),
@@ -647,7 +669,7 @@ impl Controller {
         );
         let tool = text(r, "tool", 128)?;
         ensure!(
-            crate::board::tool_definitions()
+            crate::board::tool_definitions(self.mode)
                 .iter()
                 .chain(crate::services::tool_definitions().iter())
                 .any(|v| v["name"] == tool),
@@ -667,6 +689,7 @@ impl Controller {
             ticket.clone(),
             Ticket {
                 worker: i,
+                call_id: call.into(),
                 turn_id: text(r, "turn_id", 256)?.into(),
                 revision: self.revision,
                 tool: tool.into(),
@@ -676,10 +699,34 @@ impl Controller {
         Ok(json!({"ticket":ticket}))
     }
 
+    /// The reservation a consume request names. Pi's worker extension passes
+    /// the ticket with its call. Claude Code refuses a tool input that changed
+    /// after review, so its sidecar names the call by the native identity the
+    /// host sends with the request.
+    fn reserved(&self, r: &Value) -> Option<String> {
+        if let Some(ticket) = r["ticket"].as_str() {
+            return self.tickets.contains_key(ticket).then(|| ticket.to_owned());
+        }
+        let call = r["call_id"].as_str()?;
+        self.tickets
+            .iter()
+            .find(|(_, ticket)| ticket.call_id == call)
+            .map(|(key, _)| key.clone())
+    }
+
     fn consume(&mut self, r: &Value) -> Result<Value> {
+        let Some(key) = self.reserved(r) else {
+            // A sidecar that names a call by its native identity asks every
+            // live run. Only the run that reserved the call serves it.
+            ensure!(
+                r["ticket"].is_null() && r["call_id"].is_string(),
+                "Unknown or already consumed native ticket"
+            );
+            return Ok(json!({"reserved":false}));
+        };
         let ticket = self
             .tickets
-            .remove(text(r, "ticket", 128)?)
+            .remove(&key)
             .context("Unknown or already consumed native ticket")?;
         let i = ticket.worker;
         ensure!(
@@ -749,6 +796,49 @@ impl Controller {
         }
         body["actions"] = json!(actions);
         Ok(body)
+    }
+
+    /// The worker's undelivered board messages. The host hands the returned
+    /// text to the worker with the result of the tool call it just finished
+    /// and then confirms with `messages_delivered`. Until then the messages
+    /// stay queued, so a lost reply shows them again instead of never.
+    fn messages(&mut self, r: &Value) -> Result<Value> {
+        let i = self.active(r)?;
+        // A worker that has declared the whole result complete is ending its
+        // turn. New messages wait, so nothing changes what it just declared.
+        let complete = self.workers[i]
+            .outcome
+            .as_ref()
+            .is_some_and(|outcome| outcome["outcome"] == "complete");
+        let delivery = if complete {
+            None
+        } else {
+            self.board.pending_messages(i + 1)?
+        };
+        let Some(delivery) = delivery else {
+            self.deliveries[i] = None;
+            return Ok(json!({"text":""}));
+        };
+        let reply = json!({"text":delivery.text,"delivery":self.sequence});
+        self.deliveries[i] = Some((self.sequence, delivery));
+        Ok(reply)
+    }
+
+    /// Record that the host handed over the delivery it was last given.
+    fn messages_delivered(&mut self, r: &Value) -> Result<Value> {
+        let i = self.worker(r)?;
+        let confirmed = r["delivery"].as_u64();
+        let Some((_, delivery)) =
+            self.deliveries[i].take_if(|(sequence, _)| confirmed == Some(*sequence))
+        else {
+            return Ok(json!({"recorded":false}));
+        };
+        self.board.mark_delivered(&delivery)?;
+        self.journal.observe(
+            "board_messages",
+            &json!({"worker":i+1,"bytes":delivery.text.len()}),
+        )?;
+        Ok(json!({"recorded":true}))
     }
 
     fn command_start(&mut self, r: &Value) -> Result<Value> {
@@ -946,7 +1036,13 @@ impl Controller {
                 && self.workers[i].turn_id.is_none()
                 && self.workers[i].revision == self.revision
                 && let Some(cursor) = &self.workers[i].wait_cursor
-                && self.board.wait_ready(cursor)?
+                // A waiting worker also resumes when the board has messages
+                // for it; it receives them after its first tool call.
+                && (self.board.wait_ready(cursor)?
+                    || self
+                        .board
+                        .pending_messages(i + 1)
+                        .is_ok_and(|delivery| delivery.is_some()))
             {
                 self.workers[i].waiting = false;
                 actions.push(self.resume(i, message));
@@ -1167,7 +1263,7 @@ impl Controller {
     fn persist(&self) -> Result<()> {
         atomic_json(
             &self.workspace.run_dir.join("claude.json"),
-            &json!({"version":1,"host":host_name(self.host),"runtime_version":env!("CARGO_PKG_VERSION"),"host_version":self.host_version,"package_root":self.package_root,"session_id":self.session_id,
+            &json!({"version":1,"host":host_name(self.host),"mode":self.mode,"runtime_version":env!("CARGO_PKG_VERSION"),"host_version":self.host_version,"package_root":self.package_root,"session_id":self.session_id,
             "workspace":self.workspace,"project":self.workspace.original,"token_digest":self.token_digest,"task":self.task,"revision":self.revision,"sequence":self.sequence,"native_host":self.native_host,
             "runtime":self.runtime,"workers":self.workers,"worker_scopes":self.worker_scopes,"services":self.services.process_identities(),"candidate":self.candidate,"status":self.status,
             "stop_requested":self.stop_requested,"finished":self.finished,"finalization":self.finalization,"final_result":self.final_result,"retained_artifacts":self.retained_artifacts}),
@@ -1417,10 +1513,14 @@ fn recover_at(run_dir: &Path, request: &Value) -> Result<Value> {
             let scopes: Vec<FilesystemScope> = serde_json::from_value(
                 saved["worker_scopes"][worker].clone(),
             ).context("Saved run lacks native check-input permissions; its result must be preserved for recovery instead of automatic delivery")?;
+            // A run saved before SpecLM recorded no mode and ran classic.
+            let mode = serde_json::from_value(saved["mode"].clone())
+                .unwrap_or_else(|_| Mode::before_speclm());
             let mut board = Board::open(
                 &prepared.run_dir,
                 &prepared.baseline,
                 prepared.workers.clone(),
+                mode,
             )?;
             ensure!(
                 board.set_worker_scopes(worker + 1, scopes.clone())? == scopes,
@@ -1514,6 +1614,9 @@ mod tests {
     use std::fs;
 
     fn prepared_controller() -> (tempfile::TempDir, Controller) {
+        prepared_controller_in(Mode::Classic)
+    }
+    fn prepared_controller_in(mode: Mode) -> (tempfile::TempDir, Controller) {
         let temp = tempfile::tempdir().unwrap();
         let project = temp.path().join("project");
         fs::create_dir(&project).unwrap();
@@ -1529,6 +1632,7 @@ mod tests {
         let runtime = ProcessIdentity::capture(std::process::id()).unwrap();
         let c = Controller::from_workspace(
             NativeHost::Claude,
+            mode,
             lock,
             workspace,
             "session".into(),
@@ -1545,7 +1649,10 @@ mod tests {
         (temp, c)
     }
     fn controller() -> (tempfile::TempDir, Controller) {
-        let (temp, mut c) = prepared_controller();
+        controller_in(Mode::Classic)
+    }
+    fn controller_in(mode: Mode) -> (tempfile::TempDir, Controller) {
+        let (temp, mut c) = prepared_controller_in(mode);
         for slot in 1..=2 {
             c.handle(json!({"op":"bind","slot":slot,"agent_id":format!("agent-{slot}")}))
                 .unwrap();
@@ -2177,6 +2284,169 @@ mod tests {
                 assert!(!run_dir.join("workspace").join(name).exists());
             }
         }
+    }
+
+    #[test]
+    fn a_reserved_call_is_served_once_by_its_native_identity() {
+        let (_temp, mut c) = controller();
+        let args =
+            json!({"idempotency_key":"task","title":"Parser","description":"Write the parser"});
+        reserve(&mut c, 1, "call-1", "delm_task_create", args.clone());
+        let consume = |c: &mut Controller, call: &str, args: &Value| {
+            c.handle(
+                json!({"op":"consume","call_id":call,"tool":"delm_task_create","arguments":args}),
+            )
+        };
+        // A call this run did not reserve belongs to another run, or to nobody.
+        assert_eq!(
+            consume(&mut c, "call-2", &args).unwrap(),
+            json!({"reserved":false})
+        );
+        // The reserved call must arrive exactly as it was reserved.
+        let changed =
+            json!({"idempotency_key":"task","title":"Other","description":"Write the parser"});
+        assert!(consume(&mut c, "call-1", &changed).is_err());
+        reserve(&mut c, 1, "call-3", "delm_task_create", args.clone());
+        let served = consume(&mut c, "call-3", &args).unwrap();
+        assert_eq!(served["result"]["state"], "available");
+        assert_eq!(
+            consume(&mut c, "call-3", &args).unwrap(),
+            json!({"reserved":false})
+        );
+        // A request that names neither a ticket nor a call is refused.
+        assert!(
+            c.handle(json!({"op":"consume","tool":"delm_task_create","arguments":args}))
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn the_launch_contract_and_saved_run_state_the_mode() {
+        for mode in [Mode::SpecLm, Mode::Classic] {
+            let (_temp, c) = prepared_controller_in(mode);
+            assert_eq!(c.ready()["mode"], mode.as_str());
+            let saved = read_state(&c.workspace.run_dir.join("claude.json")).unwrap();
+            assert_eq!(saved["mode"], mode.as_str());
+        }
+    }
+
+    #[test]
+    fn speclm_board_messages_stay_queued_until_the_host_confirms_them_and_classic_has_none() {
+        let create =
+            json!({"idempotency_key":"task","title":"Parser","description":"Write the parser"});
+        let messages = |c: &mut Controller, slot: usize| {
+            c.handle(json!({"op":"messages","agent_id":format!("agent-{slot}"),"turn_id":format!("turn-{slot}")}))
+        };
+        let confirm = |c: &mut Controller, delivery: &Value| {
+            c.handle(json!({"op":"messages_delivered","agent_id":"agent-2","delivery":delivery}))
+                .unwrap()["recorded"]
+                .clone()
+        };
+
+        let (_temp, mut c) = controller_in(Mode::SpecLm);
+        tool(&mut c, 1, "call-1", "delm_task_create", create.clone());
+        assert_eq!(messages(&mut c, 1).unwrap()["text"], "");
+        let first = messages(&mut c, 2).unwrap();
+        let text = first["text"].as_str().unwrap();
+        assert!(text.starts_with(
+            "DeLM board messages for worker 2 (1):\n1. New task #1 \"Parser\" (available, task_id "
+        ));
+        // A reply the host never confirmed is handed out again.
+        let again = messages(&mut c, 2).unwrap();
+        assert_eq!(again["text"], first["text"]);
+        assert_eq!(confirm(&mut c, &first["delivery"]), false);
+        assert_eq!(confirm(&mut c, &again["delivery"]), true);
+        assert_eq!(confirm(&mut c, &again["delivery"]), false);
+        assert_eq!(messages(&mut c, 2).unwrap()["text"], "");
+        // Only the worker's own active turn can take its messages.
+        assert!(
+            c.handle(json!({"op":"messages","agent_id":"agent-2","turn_id":"turn-1"}))
+                .is_err()
+        );
+        assert!(
+            c.handle(json!({"op":"messages","agent_id":"stranger","turn_id":"turn-2"}))
+                .is_err()
+        );
+
+        let (_temp, mut c) = controller();
+        tool(&mut c, 1, "call-1", "delm_task_create", create);
+        assert_eq!(messages(&mut c, 2).unwrap()["text"], "");
+    }
+
+    #[test]
+    fn a_worker_that_declared_the_result_complete_receives_no_more_board_messages() {
+        let (_temp, mut c) = controller_in(Mode::SpecLm);
+        tool(
+            &mut c,
+            1,
+            "call-1",
+            "delm_task_create",
+            json!({"idempotency_key":"task","title":"Parser","description":"Write the parser"}),
+        );
+        tool(
+            &mut c,
+            2,
+            "call-2",
+            "delm_complete",
+            json!({"idempotency_key":"complete","expected_revision":1,"outcome":"complete","summary":"Implemented","checks":[]}),
+        );
+        let reply = c
+            .handle(json!({"op":"messages","agent_id":"agent-2","turn_id":"turn-2"}))
+            .unwrap();
+        assert_eq!(reply["text"], "");
+    }
+
+    #[test]
+    fn a_waiting_worker_resumes_when_the_board_has_messages_for_it() {
+        let (_temp, mut c) = controller_in(Mode::SpecLm);
+        let task = tool(
+            &mut c,
+            1,
+            "call-1",
+            "delm_task_create",
+            json!({"idempotency_key":"task","title":"Core","description":"Write the core"}),
+        );
+        tool(
+            &mut c,
+            1,
+            "call-2",
+            "delm_task_claim",
+            json!({"idempotency_key":"claim","task_id":task["result"]["task_id"]}),
+        );
+        // Worker 2 has seen the new task, then waits for it.
+        let seen = c
+            .handle(json!({"op":"messages","agent_id":"agent-2","turn_id":"turn-2"}))
+            .unwrap();
+        c.handle(
+            json!({"op":"messages_delivered","agent_id":"agent-2","delivery":seen["delivery"]}),
+        )
+        .unwrap();
+        let dependency = format!("task:{}", task["result"]["task_id"]);
+        tool(
+            &mut c,
+            2,
+            "call-3",
+            "delm_complete",
+            json!({"idempotency_key":"wait","expected_revision":1,"outcome":"waiting","summary":"Waiting for the core","dependency":dependency}),
+        );
+        let ended = c
+            .handle(json!({"op":"turn_end","agent_id":"agent-2","turn_id":"turn-2","reason":"completed","answer":"Waiting"}))
+            .unwrap();
+        assert!(ended["actions"].as_array().unwrap().is_empty());
+        // The task is not done, but worker 1 reports a failure: worker 2 resumes.
+        let reported = tool(
+            &mut c,
+            1,
+            "call-4",
+            "delm_publish",
+            json!({"idempotency_key":"report","summary":"Config is wrong","paths":[],"failure":"the default port is taken"}),
+        );
+        let actions = reported["actions"].as_array().unwrap();
+        assert_eq!(actions.len(), 1);
+        assert_eq!(
+            (&actions[0]["type"], &actions[0]["agent_id"]),
+            (&json!("resume"), &json!("agent-2"))
+        );
     }
 
     #[test]
@@ -2930,6 +3200,7 @@ mod tests {
         assert!(
             Controller::from_workspace(
                 NativeHost::Claude,
+                Mode::Classic,
                 lock,
                 workspace,
                 "session".into(),

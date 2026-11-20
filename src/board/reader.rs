@@ -380,6 +380,7 @@ mod tests {
             root.path(),
             &root.path().join("baseline"),
             [root.path().join("worker1"), root.path().join("worker2")],
+            crate::mode::Mode::Classic,
         )
         .unwrap();
         (root, board)

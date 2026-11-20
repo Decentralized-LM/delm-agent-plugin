@@ -120,7 +120,7 @@ export function register(on) {
     const result = await next(e);
     await record($, {event:'spawn', at:await $.clock.now(), agent:result.agentId,
       parent:e.parentAgentId, fork:e.fork, cwd:e.cwd, permissionMode:e.permissionMode, model:result.model,
-      denied:result.deny});
+      denied:result.deny, resume:Boolean(e.resume)});
     if (!e.parentAgentId) await record($, {event:'parent_tools', at:await $.clock.now(),
       phase:'after_spawn', agent:result.agentId, tools:(await $.tool.list()).map(tool=>tool.name).sort()});
     return result;
@@ -189,7 +189,9 @@ def inspect(project, original, native, journal, run_dir=None):
     publishers = sorted({row["worker"] for row in publications})
     parent_step = next((row for row in native if row.get("event") == "first_step" and not row.get("agent")), None)
     peer_steps = [row for row in native if row.get("event") == "first_step" and row.get("agent")]
-    spawn = [row for row in native if row.get("event") == "spawn" and row.get("agent") and not row.get("parent")]
+    # The host raises a spawn event again when it resumes a waiting peer.
+    spawn = [row for row in native if row.get("event") == "spawn" and row.get("agent") and not row.get("parent")
+             and not row.get("resume")]
     parent_tools = [row for row in native if row.get("event") == "parent_tools"]
     spawn_by_agent = {row["agent"]: row for row in spawn}
     pool_witnesses = []
@@ -324,6 +326,7 @@ def main():
     parser.add_argument("--out", type=Path, required=True, help="New evidence directory; must not already exist")
     parser.add_argument("--authorize-model-use", action="store_true", help="Explicitly permit this bounded real-model fixture")
     parser.add_argument("--timeout", type=int, default=150, help="Work deadline in seconds, at most 150")
+    parser.add_argument("--classic", action="store_true", help="Run classic DeLM instead of SpecLM")
     parser.add_argument("--claude", default="claude")
     args = parser.parse_args()
     if not args.authorize_model_use:
@@ -335,7 +338,7 @@ def main():
         parser.error("Qualification requires native arm64 or x86_64 macOS.")
     native_architecture(architecture)
     plugin = args.plugin.resolve()
-    if not all((plugin / name).is_file() for name in ["bin/delm", ".claude-plugin/plugin.json", "hooks/delm.js", "hooks/worker.md"]):
+    if not all((plugin / name).is_file() for name in ["bin/delm", ".claude-plugin/plugin.json", "hooks/delm.js", "hooks/worker.md", "hooks/worker-classic.md"]):
         parser.error("--plugin must name the complete staged Claude payload.")
     output = args.out.resolve()
     if output.exists():
@@ -346,13 +349,14 @@ def main():
     if not claude:
         parser.error("Claude Code CLI is not available.")
     version = subprocess.check_output([claude, "--version"], text=True, timeout=10).strip()
-    source_files = sorted(set(SOURCE.glob("src/**/*.rs")) | set(SOURCE.glob("hosts/claude/**/*.js")) | {SOURCE / "plugin/worker.md"})
+    source_files = sorted(set(SOURCE.glob("src/**/*.rs")) | set(SOURCE.glob("hosts/claude/**/*.js")) | {SOURCE / "plugin/worker.md", SOURCE / "plugin/worker-classic.md"})
     metadata = {"host_version_before": version, "plugin": str(plugin), "binary_sha256": digest(plugin / "bin/delm"),
                 "runtime_sources_sha256": source_state(SOURCE)["runtimeSourcesSha256"],
                 "fixture_sha256": digest(Path(__file__)), "architecture": architecture,
                 "adapter_sha256": claude_adapter_digest(plugin),
                 "source_sha256": {str(path.relative_to(SOURCE)): digest(path) for path in source_files},
                 "task_sha256": hashlib.sha256(TASK.encode()).hexdigest(), "permissions": "unchanged native user setup",
+                "mode": "classic" if args.classic else "speclm",
                 "headless_fork_capability": "CLAUDE_CODE_FORK_SUBAGENT=1 (interactive native fork parity)"}
     save(output / "metadata.json", metadata)
     env = os.environ.copy()
@@ -373,7 +377,7 @@ def main():
             process.stdin.write(json.dumps({"type": "user", "message": {"role": "user", "content": text}}) + "\n")
             process.stdin.flush()
 
-        send("/delm:run " + TASK)
+        send("/delm:run " + ("--classic " if args.classic else "") + TASK)
         try:
             while process.poll() is None:
                 for key, _ in selector.select(timeout=0.2):

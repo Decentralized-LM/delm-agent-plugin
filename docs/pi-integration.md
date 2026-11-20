@@ -20,6 +20,10 @@ Pi has no in-process fork of a conversation into parallel agents. Its building b
 So the Pi host follows the Claude shape, not the Codex shape: the parent session's DeLM extension owns
 the two workers, and the shared Rust controller owns the board, evidence and delivery.
 
+Pi runs classic DeLM. SpecLM, the default on Codex and Claude Code, is not implemented for Pi yet: Pi
+workers receive the classic worker policy and tool definitions, and the board sends them no messages.
+`--classic` is not a Pi option. See [collaboration modes](architecture.md#collaboration-modes).
+
 ```mermaid
 flowchart LR
   User["/delm:run"] --> Ext[Parent Pi extension]
@@ -52,7 +56,7 @@ pi --mode rpc --session-dir <run's session dir> --session <forked file> --append
 ```
 
 with `cwd` set to the private directory and `DELM_PI_WORKER` set to the slot. The worker policy is
-the shared `plugin/worker.md` plus a short Pi note (tool prefix, how to end a turn). The worker
+the shared `plugin/worker-classic.md` plus a short Pi note (tool prefix, how to end a turn). The worker
 extension registers the DeLM MCP server (`delm pi mcp`, `exposure: direct`) at `session_start`, so the
 model sees `mcp__delm__delm_publish` and the other coordination tools as ordinary tools.
 

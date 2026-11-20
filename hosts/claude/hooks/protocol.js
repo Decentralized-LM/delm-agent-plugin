@@ -17,10 +17,16 @@ export function validateReady(value) {
       || value.workers.some((worker, index) => worker?.slot !== index + 1
         || typeof worker.cwd !== 'string' || !worker.cwd.startsWith('/'))
       || value.workers[0].cwd === value.workers[1].cwd
-      || !Number.isSafeInteger(value.revision) || value.revision < 1) {
+      || !Number.isSafeInteger(value.revision) || value.revision < 1
+      || (value.mode !== undefined && !['speclm', 'classic'].includes(value.mode))) {
     throw new Error('DeLM returned an invalid native launch contract.');
   }
   return value;
+}
+
+// A run saved before SpecLM recorded no mode and ran classic DeLM.
+export function isSpecLm(ready) {
+  return ready?.mode === 'speclm';
 }
 
 export function toolArguments(event) {

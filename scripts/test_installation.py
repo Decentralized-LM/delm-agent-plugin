@@ -578,10 +578,12 @@ class BuildTests(unittest.TestCase):
             self.assertEqual(root_manifest["pi"]["extensions"], package_release.PI_EXTENSIONS)
             self.assertEqual(root_manifest["repository"], "https://github.com/example/delm")
             self.assertEqual(json.loads((output / "plugins/delm-pi/package.json").read_text())["repository"], "https://github.com/example/delm")
-            self.assertEqual((output / "plugins/delm-pi/worker.md").read_bytes(), (source / "plugin/worker.md").read_bytes())
+            self.assertEqual((output / "plugins/delm-pi/worker.md").read_bytes(), (source / "plugin/worker-classic.md").read_bytes())
             self.assertIn("pi install git:github.com/example/delm@marketplace", (output / "README.md").read_text())
             self.assertEqual((output / "plugins/delm-claude/hooks/worker.md").read_bytes(),
                              (source / "plugin/worker.md").read_bytes())
+            self.assertEqual((output / "plugins/delm-claude/hooks/worker-classic.md").read_bytes(),
+                             (source / "plugin/worker-classic.md").read_bytes())
             self.assertEqual(json.loads((output / ".claude-plugin/marketplace.json").read_text())["plugins"][0]["source"],
                              "./plugins/delm-claude")
             self.assertIn("plugins/delm/hooks/hooks.json", (output / "SHA256SUMS").read_text())
@@ -649,6 +651,8 @@ class BuildTests(unittest.TestCase):
                              {*build.CLAUDE_PACKAGE_FILES, "bin/delm"})
             self.assertEqual((source / ".build/plugin-claude/hooks/worker.md").read_bytes(),
                              (source / "plugin/worker.md").read_bytes())
+            self.assertEqual((source / ".build/plugin-claude/hooks/worker-classic.md").read_bytes(),
+                             (source / "plugin/worker-classic.md").read_bytes())
 
     def test_pi_package_stages_extensions_and_the_shared_worker_policy(self):
         with tempfile.TemporaryDirectory(prefix="delm pi build ") as temporary:
@@ -660,7 +664,7 @@ class BuildTests(unittest.TestCase):
                 build.build(source, runtime, host="pi")
             package = source / ".build/plugin-pi"
             self.assertEqual(set(install_support.package_files(package)), {*build.PI_PACKAGE_FILES, "bin/delm"})
-            self.assertEqual((package / "worker.md").read_bytes(), (source / "plugin/worker.md").read_bytes())
+            self.assertEqual((package / "worker.md").read_bytes(), (source / "plugin/worker-classic.md").read_bytes())
             manifest = json.loads((package / "package.json").read_text())
             self.assertEqual(manifest["pi"]["extensions"], ["./extensions/delm.ts", "./extensions/delm-worker.ts"])
             (source / "hosts/pi/package.json").write_text(json.dumps({"name": "delm-pi", "pi": {"extensions": ["./extensions/delm.ts"]}}))

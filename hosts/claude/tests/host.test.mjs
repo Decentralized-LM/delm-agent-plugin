@@ -32,13 +32,13 @@ async function fixture(options = {}) {
       handler: typeof matcher === 'function' ? matcher : handler});
     return {catch: () => {}};
   });
-  const requests = [], commands = [], timers = [], notices = [], prompts = [], directories = [];
+  const requests = [], commands = [], timers = [], notices = [], prompts = [], directories = [], spawns = [];
   const agents = new Map(), store = options.store || new Map();
   let session = options.session || 'session-fixture', revision = 1;
   let finalization = null, generation = 0;
   const streams = [];
   function createStream() {
-    const state = {queued: [{stream: 'stdout', text: JSON.stringify({...ready, session_id: session}) + '\n'}], waiting: null};
+    const state = {queued: [{stream: 'stdout', text: JSON.stringify({...ready, ...options.ready, session_id: session}) + '\n'}], waiting: null};
     streams.push(state);
     return {
       next: () => state.queued.length ? Promise.resolve({value: state.queued.shift(), done: false})
@@ -54,9 +54,9 @@ async function fixture(options = {}) {
       append: async input => { prompts.push(input); return {uuid: 'stored-update', message: input.message}; },
     },
     store: {get: async key => store.get(key), set: async (key, value) => { store.set(key, structuredClone(value)); }},
-    fs: {read: async () => 'Shared DeLM worker contract.'},
+    fs: {read: async path => options.files?.[path] ?? 'Shared DeLM worker contract.'},
     process: {
-      spawn: () => createStream(),
+      spawn: init => { spawns.push(init); return createStream(); },
       run: async (argv, init) => {
         directories.push({argv: argv.slice(1, 3).join(' '), cwd: init.cwd});
         const request = JSON.parse(init.stdin);
@@ -64,6 +64,14 @@ async function fixture(options = {}) {
         if (argv.includes('recover')) return {exitCode: 0, stdout: JSON.stringify({status: 'interrupted', message: 'Saved work is recoverable.'}), stderr: ''};
         let result = {};
         if (request.op === 'reserve') result = {ticket: 'one-use-ticket'};
+        if (request.op === 'messages') {
+          if (options.messages === 'unavailable') return {exitCode: 1, stdout: '', stderr: 'DeLM is no longer running'};
+          result = {text: options.messages || '', delivery: 41};
+        }
+        if (request.op === 'messages_delivered') {
+          if (options.confirmation === 'unavailable') return {exitCode: 1, stdout: '', stderr: 'DeLM is no longer running'};
+          result = {recorded: true};
+        }
         if (request.op === 'update') {
           if (finalization?.started || finalization?.intent === 'cancel') {
             return {exitCode:0, stdout:JSON.stringify({ok:false,error:'DeLM is finishing. This update was not delivered.'}),stderr:''};
@@ -156,7 +164,7 @@ async function fixture(options = {}) {
     else state.queued.push(item);
     await setImmediate();
   }
-  return {host, call, step, launch, spawn, event, requests, agents, timers, prompts, store, notices, directories,
+  return {host, call, step, launch, spawn, event, requests, agents, timers, prompts, store, notices, directories, spawns,
     retryFinish: () => module.retryFinish(host,session), select: id => { session = id; }};
 }
 
@@ -216,14 +224,18 @@ test('a parent ending without both native peers cancels the incomplete launch', 
   assert.equal(normal.requests.some(request => request.op === 'cancel'), false);
 });
 
-test('coordination tickets pass through native permission middleware and cannot be forged', async () => {
+test('coordination calls are reserved by native identity, pass on unchanged, and cannot be forged', async () => {
   const f = await fixture(); await f.launch(); await f.spawn(); await f.step('peer-1');
-  const event = {tool: protocol.TOOL_PREFIX + 'delm_status', agentId: 'peer-1', tool_use_id: 'call-1'};
+  const event = {tool: protocol.TOOL_PREFIX + 'delm_status', agentId: 'peer-1', tool_use_id: 'call-1', summary: 'working'};
   let observed;
   const nativeDenial = {deny: 'Native permissions refused this call'};
   const result = await f.call('tool.call', event, async input => { observed = input; return nativeDenial; });
   assert.equal(result, nativeDenial);
-  assert.deepEqual(observed._delm, {socket: ready.socket, ticket: 'one-use-ticket'});
+  // Claude reviews the input the model wrote, so the hook must not change it.
+  assert.deepEqual(observed, event);
+  const reserved = f.requests.find(request => request.op === 'reserve');
+  assert.deepEqual({agent: reserved.agent_id, call: reserved.call_id, tool: reserved.tool, arguments: reserved.arguments},
+    {agent: 'peer-1', call: 'call-1', tool: 'delm_status', arguments: {summary: 'working'}});
   assert.equal(f.requests.at(-1).op, 'revoke');
   const count = f.requests.length;
   const forged = await f.call('tool.call', {...event, _delm: {ticket: 'forged'}});
@@ -1135,4 +1147,90 @@ test('a final report that cannot be posted says so without marking the finished 
     f.notices.join('\n'));
   assert.equal(f.notices.some(line => /needs attention/.test(line)), false);
   assert.equal(f.store.get('native-run:session-fixture').phase, 'delivered');
+});
+
+test('the launch contract may name a mode, and a run without one is classic', () => {
+  assert.equal(protocol.validateReady({...ready, mode: 'speclm'}).mode, 'speclm');
+  assert.equal(protocol.validateReady({...ready, mode: 'classic'}).mode, 'classic');
+  assert.throws(() => protocol.validateReady({...ready, mode: 'other'}));
+  assert.equal(protocol.isSpecLm({...ready, mode: 'speclm'}), true);
+  assert.equal(protocol.isSpecLm({...ready, mode: 'classic'}), false);
+  assert.equal(protocol.isSpecLm(ready), false);
+});
+
+test('the runtime receives the arguments as typed and its reply selects the worker policy', async () => {
+  const files = {
+    '/fixture/plugin/hooks/worker.md': 'SpecLM worker policy.',
+    '/fixture/plugin/hooks/worker-classic.md': 'Classic worker policy.',
+  };
+  const speclm = await fixture({files, ready: {mode: 'speclm', task: 'Build a useful tool.'}});
+  await speclm.call('session.start', {cwd: '/fixture/project'});
+  const launched = await speclm.call('command.run', {command: 'delm:run', args: 'Build a useful tool.'});
+  assert.equal(JSON.parse(speclm.spawns[0].input).task, 'Build a useful tool.');
+  assert.match(launched.args, /SpecLM worker policy\./);
+  assert.doesNotMatch(launched.args, /Classic worker policy\./);
+  assert.equal(speclm.store.get('native-run:session-fixture').ready.mode, 'speclm');
+
+  const classic = await fixture({files, ready: {mode: 'classic', task: 'Build a useful tool.'}});
+  await classic.call('session.start', {cwd: '/fixture/project'});
+  const old = await classic.call('command.run', {command: 'delm:run', args: '  --classic Build a useful tool. '});
+  assert.equal(JSON.parse(classic.spawns[0].input).task, '--classic Build a useful tool.');
+  assert.match(old.args, /Classic worker policy\./);
+  assert.doesNotMatch(old.args, /SpecLM worker policy\./);
+  assert.match(old.args, /User request:\nBuild a useful tool\.$/);
+});
+
+test('SpecLM hands a peer its board messages with the result of its tool call', async () => {
+  const text = 'DeLM board messages for worker 1 (1):\n1. New task #2 "Parser" (available, task_id 7): Write it';
+  const f = await fixture({ready: {mode: 'speclm'}, messages: text});
+  await f.launch(); await f.spawn('peer-1'); await f.spawn('peer-2'); await f.step('peer-1');
+  const event = {hook_event_name: 'PostToolUse', agent_id: 'peer-1', tool_name: 'Read', tool_use_id: 'read-1'};
+
+  assert.deepEqual(await f.call('classic.PostToolUse', event, async () => ({})), {additionalContext: [text]});
+  const sent = f.requests.filter(request => request.op === 'messages');
+  assert.deepEqual(sent.map(({agent_id, turn_id}) => ({agent_id, turn_id})), [{agent_id: 'peer-1', turn_id: 'worker-turn'}]);
+  // The hook confirms the delivery it was given before handing the text over.
+  const confirmed = f.requests.at(-1);
+  assert.deepEqual({op: confirmed.op, agent: confirmed.agent_id, delivery: confirmed.delivery},
+    {op: 'messages_delivered', agent: 'peer-1', delivery: 41});
+  // Context from the user's own hooks is kept, and a failed call delivers too.
+  assert.deepEqual(await f.call('classic.PostToolUse', event, async () => ({additionalContext: ['lint ran']})),
+    {additionalContext: ['lint ran', text]});
+  assert.deepEqual(await f.call('classic.PostToolUseFailure', {...event, hook_event_name: 'PostToolUseFailure'},
+    async () => ({})), {additionalContext: [text]});
+
+  // Nothing is requested for the parent, a peer without an active turn, or another agent.
+  const before = f.requests.length;
+  assert.deepEqual(await f.call('classic.PostToolUse', {...event, agent_id: undefined}, async () => ({})), {});
+  assert.deepEqual(await f.call('classic.PostToolUse', {...event, agent_id: 'peer-2'}, async () => ({})), {});
+  assert.deepEqual(await f.call('classic.PostToolUse', {...event, agent_id: 'unrelated'}, async () => ({})), {});
+  assert.equal(f.requests.length, before);
+});
+
+test('board message delivery is silent when there is nothing to say or the bridge is unavailable', async () => {
+  const event = {hook_event_name: 'PostToolUse', agent_id: 'peer-1', tool_name: 'Bash', tool_use_id: 'bash-1'};
+  const quiet = await fixture({ready: {mode: 'speclm'}});
+  await quiet.launch(); await quiet.spawn('peer-1'); await quiet.spawn('peer-2'); await quiet.step('peer-1');
+  assert.deepEqual(await quiet.call('classic.PostToolUse', event, async () => ({additionalContext: ['kept']})),
+    {additionalContext: ['kept']});
+
+  // A lost confirmation still shows the messages; they stay queued and may repeat.
+  const unconfirmed = await fixture({ready: {mode: 'speclm'}, messages: 'One message', confirmation: 'unavailable'});
+  await unconfirmed.launch(); await unconfirmed.spawn('peer-1'); await unconfirmed.spawn('peer-2'); await unconfirmed.step('peer-1');
+  assert.deepEqual(await unconfirmed.call('classic.PostToolUse', event, async () => ({})), {additionalContext: ['One message']});
+
+  const down = await fixture({ready: {mode: 'speclm'}, messages: 'unavailable'});
+  await down.launch(); await down.spawn('peer-1'); await down.spawn('peer-2'); await down.step('peer-1');
+  assert.deepEqual(await down.call('classic.PostToolUse', event, async () => ({})), {});
+  assert.equal(down.notices.some(line => /needs attention|paused/.test(line)), false);
+});
+
+test('classic runs never ask for board messages', async () => {
+  for (const options of [{ready: {mode: 'classic'}, messages: 'unexpected'}, {messages: 'unexpected'}]) {
+    const f = await fixture(options);
+    await f.launch(); await f.spawn('peer-1'); await f.spawn('peer-2'); await f.step('peer-1');
+    const event = {hook_event_name: 'PostToolUse', agent_id: 'peer-1', tool_name: 'Bash', tool_use_id: 'bash-1'};
+    assert.deepEqual(await f.call('classic.PostToolUse', event, async () => ({})), {});
+    assert.equal(f.requests.some(request => request.op === 'messages'), false);
+  }
 });

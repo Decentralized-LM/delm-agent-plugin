@@ -228,6 +228,7 @@ pub async fn stock_request_with_parent_turn(
         host_executable,
         seconds,
         policy: json!({}),
+        mode: crate::mode::Mode::SpecLm,
     };
     crate::compatibility::qualify(&request).await.with_context(|| {
         format!("Installed {version} did not pass DeLM compatibility checks. No model turn was started. Update Codex or DeLM and retry; your Codex installation was not changed")
@@ -1382,7 +1383,7 @@ pub fn worker_thread_request(
         let mut params = json!({"cwd":project,"config":config,"model":request.model,
             "modelProvider":request.model_provider,"serviceTier":request.service_tier,
             "approvalPolicy":request.policy["approval_policy"],"developerInstructions":developer,
-            "dynamicTools":crate::board::tool_definitions(),"ephemeral":false});
+            "dynamicTools":crate::board::tool_definitions(request.mode),"ephemeral":false});
         if let Some(effort) = &request.reasoning_effort {
             params["config"]["model_reasoning_effort"] = json!(effort);
         }

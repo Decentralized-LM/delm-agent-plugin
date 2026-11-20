@@ -12,6 +12,18 @@ The input limit is 10,000,000,000 bytes, including Git history, ignored dependen
 
 Preparation uses native macOS copy-on-write cloning on the same local filesystem. There is no full-copy fallback. Unsupported Git administration, external links in admitted source, special files, and unstable captures are rejected. Ignored files and recognized credentials are counted but omitted from worker copies; exclusions are recorded.
 
+## Choosing SpecLM or classic DeLM
+
+A run uses SpecLM unless it starts with `--classic`:
+
+| Host | SpecLM (default) | Classic DeLM |
+| --- | --- | --- |
+| Codex | `$delm:run <task>` | `$delm:run --classic <task>` |
+| Claude Code | `/delm:run <task>` | `/delm:run --classic <task>` |
+| Pi | Not available yet | `/delm:run <task>` |
+
+`--classic` must be the first word after the command, and the choice applies to the whole run. With SpecLM, agents build on each other's unfinished drafts and merge later changes into their own edits. Classic DeLM is the behavior of earlier releases: whole-file imports, and waiting for a peer's finished work. Stopping, status, recovery, and delivery are the same in both. If a SpecLM run does not suit a project, start the next run with `--classic`.
+
 ## Codex setup and capability inheritance
 
 Use stock Codex CLI on `PATH` with an existing native login. A desktop or IDE installation without the CLI is insufficient.

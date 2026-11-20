@@ -421,7 +421,7 @@ mod completion_tests {
         for path in [&run, &baseline, &workers[0], &workers[1]] {
             fs::create_dir(path).unwrap();
         }
-        let mut board = Board::open(&run, &baseline, workers).unwrap();
+        let mut board = Board::open(&run, &baseline, workers, crate::mode::Mode::Classic).unwrap();
         for worker in 1..=2 {
             let root = board.worker_path(worker).unwrap().to_path_buf();
             board

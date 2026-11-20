@@ -53,7 +53,7 @@ def startup_source_digest(source):
     """Bind production source, host resources and every imported harness helper."""
     source = Path(source)
     names = set(PACKAGE_FILES) | {
-        "Cargo.toml", "Cargo.lock", "plugin/worker.md", "scripts/verify_codex_startup.py",
+        "Cargo.toml", "Cargo.lock", "plugin/worker.md", "plugin/worker-classic.md", "scripts/verify_codex_startup.py",
         "scripts/build.py", "scripts/install_support.py", "scripts/verify_fresh_install.py",
         "scripts/verify_native_lifecycle.py", "scripts/maintenance.py",
         "scripts/dependency_notices.py",

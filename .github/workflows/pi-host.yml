@@ -8,7 +8,7 @@ on:
     branches: [pi-host, main]
     paths:
       - hosts/pi/**
-      - plugin/worker.md
+      - plugin/worker-classic.md
       - scripts/build.py
       - scripts/build.sh
       - scripts/test_installation.py
@@ -19,7 +19,7 @@ on:
   pull_request:
     paths:
       - hosts/pi/**
-      - plugin/worker.md
+      - plugin/worker-classic.md
       - scripts/build.py
       - scripts/test_installation.py
       - src/**

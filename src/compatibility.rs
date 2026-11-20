@@ -208,7 +208,7 @@ fn wire_sample(field: &str) -> Value {
         | "includeLayers"
         | "forceReload" => json!(true),
         "config" => json!({}),
-        "dynamicTools" => json!(crate::board::tool_definitions()),
+        "dynamicTools" => json!(crate::board::tool_definitions(crate::mode::Mode::SpecLm)),
         "input" => json!([crate::workers::text_input("compatibility probe")]),
         "environments" => json!([{"environmentId":"local","cwd":"/private/tmp",
             "runtimeWorkspaceRoots":["/private/tmp"]}]),

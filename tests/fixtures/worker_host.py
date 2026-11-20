@@ -366,6 +366,21 @@ for line in sys.stdin:
                 create_wake_work()
         elif mode.startswith("dependency_receipt") and thread == "thread-2":
             pass
+        elif mode == "board_messages_wake":
+            # Worker 1 exposes a task and worker 2 waits for it. The board
+            # message about that task resumes worker 2, which then finishes.
+            if thread == "thread-1" and state["turns"] == 1:
+                tool(thread, turn, "delm_task_create", {
+                    "title": "Fixture task", "description": "Shared fixture work"
+                }, "wake-message-task")
+            elif thread == "thread-2" and state["turns"] > 2:
+                status(thread, turn)
+        elif mode == "board_messages":
+            # Worker 1 exposes a task. Worker 2 acts only when it is steered.
+            if thread == "thread-1":
+                tool(thread, turn, "delm_task_create", {
+                    "title": "Fixture task", "description": "Shared fixture work"
+                }, "message-task")
         elif mode == "approvals":
             approval(thread, turn)
         elif mode == "stale_approval":
@@ -431,6 +446,24 @@ for line in sys.stdin:
                 active.pop(waiting_thread, None)
                 send({"method": "turn/completed", "params": {
                     "threadId": waiting_thread, "turn": {"id": waiting_turn, "status": "completed"}}})
+        elif stage == "wake-message-task":
+            assert result.get("success"), result
+            tool("thread-2", active["thread-2"], "delm_complete", {
+                "expected_revision": 1, "outcome": "waiting", "summary": "Waiting for the fixture task",
+                "dependency": "task:{}".format(body["result"]["task_id"]), "checks": []
+            }, "wake-message-wait")
+        elif stage == "wake-message-wait":
+            assert result.get("success"), result
+            active.pop(thread, None)
+            send({"method": "turn/completed", "params": {
+                "threadId": thread, "turn": {"id": turn, "status": "completed"}}})
+        elif stage == "message-task":
+            assert result.get("success"), result
+            # Worker 2 finishes a tool call after the task exists.
+            send({"method": "item/completed", "params": {
+                "threadId": "thread-2", "turnId": active["thread-2"],
+                "item": {"type": "fileChange", "id": "fixture-change"}}})
+            status(thread, turn)
         elif stage == "status":
             if result.get("success"):
                 if mode.startswith("dependency_receipt"):

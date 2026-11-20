@@ -1,5 +1,6 @@
 //! A small MCP transport for coordination tools on native forked Codex threads.
 //! The runtime binds each connection to one worker; arguments cannot select it.
+use crate::mode::Mode;
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -114,12 +115,16 @@ impl Gateway {
         Ok(gateway)
     }
 
-    pub fn config(&self, index: usize) -> Result<Value> {
+    /// The worker's MCP server entry. The server lists its tools before it
+    /// reaches the run, so a classic run says so on its command line.
+    pub fn config(&self, index: usize, mode: Mode) -> Result<Value> {
         ensure!(index < 2, "Unknown worker");
-        Ok(
-            json!({"command":std::env::current_exe()?,"args":["worker-mcp","--socket",self.paths[index]],
-            "env":{"DELM_COORDINATION_TOKEN":self.tokens[index]},"enabled":true,"required":true,"tool_timeout_sec":120}),
-        )
+        let mut args = json!(["worker-mcp", "--socket", self.paths[index]]);
+        if mode == Mode::Classic {
+            args.as_array_mut().unwrap().push(json!("--classic"));
+        }
+        Ok(json!({"command":std::env::current_exe()?,"args":args,
+            "env":{"DELM_COORDINATION_TOKEN":self.tokens[index]},"enabled":true,"required":true,"tool_timeout_sec":120}))
     }
 }
 
@@ -180,7 +185,7 @@ async fn receive(
     Ok(())
 }
 
-fn local_response(request: &Value) -> Option<Value> {
+fn local_response(request: &Value, mode: Mode) -> Option<Value> {
     match request["method"].as_str()? {
         "initialize" => {
             let requested = request["params"]["protocolVersion"].as_str().unwrap_or("");
@@ -197,7 +202,7 @@ fn local_response(request: &Value) -> Option<Value> {
         }
         "ping" => Some(json!({})),
         "tools/list" => {
-            let mut tools = crate::board::tool_definitions();
+            let mut tools = crate::board::tool_definitions(mode);
             tools.extend(crate::services::tool_definitions());
             for tool in &mut tools {
                 if let Some(tool) = tool.as_object_mut() {
@@ -237,7 +242,7 @@ fn native_turn_id(request: &Value) -> Result<Option<String>> {
 }
 
 /// No stdout logging: every line belongs to the MCP protocol.
-pub async fn serve_stdio(socket: &Path) -> Result<()> {
+pub async fn serve_stdio(socket: &Path, mode: Mode) -> Result<()> {
     let token = std::env::var("DELM_COORDINATION_TOKEN").context("Missing worker binding")?;
     let mut input = BufReader::new(tokio::io::stdin());
     let mut output = tokio::io::stdout();
@@ -246,7 +251,7 @@ pub async fn serve_stdio(socket: &Path) -> Result<()> {
         let Some(id) = request.get("id").cloned() else {
             continue;
         };
-        let response = if let Some(result) = local_response(&request) {
+        let response = if let Some(result) = local_response(&request, mode) {
             json!({"jsonrpc":"2.0","id":id,"result":result})
         } else if request["method"] == "tools/call" {
             let reply = async {
@@ -334,7 +339,7 @@ mod tests {
 
     #[test]
     fn mcp_lists_tools_and_preserves_protocol_envelope() {
-        let result = local_response(&json!({"method":"tools/list"})).unwrap();
+        let result = local_response(&json!({"method":"tools/list"}), Mode::Classic).unwrap();
         assert!(
             result["tools"]
                 .as_array()
@@ -342,7 +347,7 @@ mod tests {
                 .iter()
                 .any(|t| t["name"] == "delm_status")
         );
-        assert!(local_response(&json!({"method":"unknown"})).is_none());
+        assert!(local_response(&json!({"method":"unknown"}), Mode::Classic).is_none());
         assert!(
             result["tools"]
                 .as_array()
@@ -353,7 +358,8 @@ mod tests {
         for version in ["2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25"] {
             assert_eq!(
                 local_response(
-                    &json!({"method":"initialize","params":{"protocolVersion":version}})
+                    &json!({"method":"initialize","params":{"protocolVersion":version}}),
+                    Mode::Classic,
                 )
                 .unwrap()["protocolVersion"],
                 version

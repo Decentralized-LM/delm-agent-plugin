@@ -3,15 +3,15 @@ use std::collections::HashMap;
 use std::os::unix::fs::{PermissionsExt, symlink};
 use std::sync::{Arc, Barrier};
 
-struct Fixture {
+pub(super) struct Fixture {
     _temp: tempfile::TempDir,
-    run: PathBuf,
+    pub(super) run: PathBuf,
     baseline: PathBuf,
-    workers: [PathBuf; 2],
+    pub(super) workers: [PathBuf; 2],
 }
 
 impl Fixture {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         let temp = tempfile::tempdir().unwrap();
         let run = temp.path().join("run");
         let baseline = temp.path().join("baseline");
@@ -27,7 +27,7 @@ impl Fixture {
         }
     }
 
-    fn seed(&self, name: &str, bytes: &[u8]) {
+    pub(super) fn seed(&self, name: &str, bytes: &[u8]) {
         for root in [&self.baseline, &self.workers[0], &self.workers[1]] {
             let path = root.join(name);
             fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -35,8 +35,12 @@ impl Fixture {
         }
     }
 
-    fn board(&self) -> Board {
-        let mut board = Board::open(&self.run, &self.baseline, self.workers.clone()).unwrap();
+    pub(super) fn board(&self) -> Board {
+        self.board_in(Mode::Classic)
+    }
+
+    pub(super) fn board_in(&self, mode: Mode) -> Board {
+        let mut board = Board::open(&self.run, &self.baseline, self.workers.clone(), mode).unwrap();
         for worker in 1..=2 {
             board.set_worker_policy(worker,&json!({"default_permissions":"test","permissions":{"test":{"filesystem":{self.workers[worker-1].to_string_lossy().as_ref():"write"}}}})).unwrap();
         }
@@ -44,7 +48,7 @@ impl Fixture {
     }
 }
 
-fn publish(board: &mut Board, worker: usize, key: &str, paths: &[&str]) -> i64 {
+pub(super) fn publish(board: &mut Board, worker: usize, key: &str, paths: &[&str]) -> i64 {
     board
         .call(
             worker,
@@ -58,7 +62,7 @@ fn publish(board: &mut Board, worker: usize, key: &str, paths: &[&str]) -> i64 {
 
 #[test]
 fn task_tools_explain_size_limits_and_reject_task_ids_as_publication_dependencies() {
-    let definitions = tool_definitions();
+    let definitions = tool_definitions(Mode::Classic);
     for name in ["delm_task_create", "delm_task_update", "delm_task_split"] {
         let tool = definitions
             .iter()

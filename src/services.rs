@@ -461,7 +461,8 @@ mod tests {
             for path in [&baseline, &workers[0], &workers[1]] {
                 fs::write(path.join("main.js"), "ready").unwrap();
             }
-            let mut board = Board::open(&run, &baseline, workers.clone()).unwrap();
+            let mut board =
+                Board::open(&run, &baseline, workers.clone(), crate::mode::Mode::Classic).unwrap();
             for worker in 1..=2 {
                 board.set_worker_policy(worker,&json!({"default_permissions":"test","permissions":{"test":{"filesystem":{workers[worker-1].to_string_lossy().as_ref():"write"}}}})).unwrap();
             }

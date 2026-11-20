@@ -1,5 +1,6 @@
 //! Explicit skill entry point. Nothing here runs when the plugin is merely loaded.
 use crate::{
+    mode::Mode,
     protocol::{Event, HostCommand},
     run::state,
 };
@@ -103,6 +104,9 @@ pub enum Command {
         effort: Option<String>,
         #[arg(long, default_value_t = crate::config::DEFAULT_RUN_SECONDS)]
         seconds: u64,
+        /// Run classic DeLM instead of SpecLM.
+        #[arg(long)]
+        classic: bool,
     },
     /// Read progress. Renew the monitoring lease only when explicitly requested.
     Status {
@@ -159,6 +163,9 @@ pub enum Command {
     WorkerMcp {
         #[arg(long)]
         socket: PathBuf,
+        /// Serve the classic DeLM tool definitions.
+        #[arg(long)]
+        classic: bool,
     },
 }
 
@@ -384,9 +391,11 @@ pub async fn execute(command: Command) -> Result<()> {
                         "status",
                         "Starting DeLM with your Codex setup.",
                     ))?;
+                    // The hook captured the text after $delm:run as typed.
+                    let (mode, task) = Mode::split(&captured.task);
                     let mut request = crate::workers::stock_request_with_parent_turn(
                         project,
-                        captured.task.clone(),
+                        task.to_owned(),
                         String::new(),
                         None,
                         None,
@@ -394,6 +403,7 @@ pub async fn execute(command: Command) -> Result<()> {
                         Some(captured.turn_id.clone()),
                     )
                     .await?;
+                    request.mode = mode;
                     if captured.captured_at_ms > 0 {
                         request.auth_settings["invocation_received_at_ms"] =
                             json!(captured.captured_at_ms);
@@ -422,7 +432,10 @@ pub async fn execute(command: Command) -> Result<()> {
         }
         Command::Follow { capture } => follow_capture(&capture).await,
         Command::LifecycleHook => native_hook().await,
-        Command::WorkerMcp { socket } => crate::worker_tools::serve_stdio(&socket).await,
+        Command::WorkerMcp { socket, classic } => {
+            let mode = if classic { Mode::Classic } else { Mode::SpecLm };
+            crate::worker_tools::serve_stdio(&socket, mode).await
+        }
         Command::Watchdog { spec } => crate::supervisor::watchdog(&spec),
         Command::Run {
             launch_token,
@@ -433,6 +446,7 @@ pub async fn execute(command: Command) -> Result<()> {
             model,
             effort,
             seconds,
+            classic,
         } => {
             crate::lifecycle::ensure_not_worker()?;
             let binding = launch_token.as_deref().map(crate::lifecycle::consume_launch).transpose().context("Native launch was not confirmed. Trust DeLM in /hooks and restart Codex before invoking the skill again")?;
@@ -467,6 +481,9 @@ pub async fn execute(command: Command) -> Result<()> {
                     binding.as_ref().map(|b| b.turn_id.clone()),
                 )
                 .await?;
+                if classic {
+                    request.mode = Mode::Classic;
+                }
                 request.attachments = read_inputs(inputs_file.as_deref())?;
                 if let Some(binding) = &binding {
                     print_event(&Event::new(

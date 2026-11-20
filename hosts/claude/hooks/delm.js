@@ -1,6 +1,6 @@
 import {
   TOOL_PREFIX, commandOutcome, completeState, decodeLines,
-  followupText, nativeLaunchContext, parseReply, toolArguments, validateReady,
+  followupText, isSpecLm, nativeLaunchContext, parseReply, toolArguments, validateReady,
 } from './protocol.js';
 import {registerBoard, observeBoard} from './board-view.js';
 
@@ -73,6 +73,30 @@ async function eventRun($, agentId) {
     for (const run of runs.values()) if (owned(run, agentId)) return run;
   }
   return currentRun($, false);
+}
+
+// SpecLM: after a peer's tool call, hand it the board messages queued for it
+// (a new task, a failure its peer reported, a new version of a file it holds).
+// Delivery never fails a tool call; undelivered messages stay queued.
+async function deliverBoardMessages($, e, next) {
+  const result = await next(e);
+  if (!e.agent_id) return result;
+  try {
+    const run = await eventRun($, e.agent_id);
+    const worker = run?.agents[e.agent_id];
+    if (!run || run.finished || run.stopping || !isSpecLm(run.ready) || !worker?.turn
+        || !ownsConversation(run) || !await current($, run)) return result;
+    const reply = await request($, run, 'messages', {agent_id: e.agent_id, turn_id: worker.turn}, 5000);
+    if (typeof reply?.text !== 'string' || !reply.text) return result;
+    // The messages stay queued until this confirmation. If it is lost, the peer
+    // may see them again, which is better than never seeing them.
+    try {
+      await request($, run, 'messages_delivered', {agent_id: e.agent_id, delivery: reply.delivery}, 5000);
+    } catch { /* The messages remain queued. */ }
+    return {...result, additionalContext: [...(result?.additionalContext ?? []), reply.text]};
+  } catch {
+    return result;
+  }
 }
 
 async function restore($, session) {
@@ -169,7 +193,12 @@ async function start($, task, session) {
   }
   if (await $.session.id() !== session) throw new Error('The conversation changed before preparation. Retry /delm:run here.');
   const project = await $.session.cwd();
-  const prompt = await $.fs.read($.plugin.root + '/hooks/worker.md');
+  // The runtime reads the mode from the arguments and names it in its reply.
+  // Load both policies first so a missing file fails before any preparation.
+  const policies = {
+    speclm: await $.fs.read($.plugin.root + '/hooks/worker.md'),
+    classic: await $.fs.read($.plugin.root + '/hooks/worker-classic.md'),
+  };
   let hostVersion = null;
   try { hostVersion = (await $.session.version()).version; } catch { /* Optional diagnostic metadata. */ }
   const stream = $.process.spawn({
@@ -191,7 +220,9 @@ async function start($, task, session) {
     const ready = validateReady(decoded.events[0]);
     if (ready.session_id !== session) throw new Error('DeLM returned workspaces for another conversation.');
     const run = {
-      ready, session, prompt, task, revision: ready.revision, agents: {}, descendants: {},
+      ready, session, prompt: isSpecLm(ready) ? policies.speclm : policies.classic,
+      task: typeof ready.task === 'string' && ready.task ? ready.task : task,
+      revision: ready.revision, agents: {}, descendants: {},
       background: {}, bindings: [], deliveries: {}, updating: null, launches: 0, awaitingLaunch: true,
       launchTurn: null, finished: false, final: null, ending: false,
       phase: 'working', finalization: null, canRetryFinish: false, settlement: null,
@@ -854,7 +885,11 @@ export function register(on) {
         ticket = reservation.ticket;
         if (typeof ticket !== 'string') throw new Error('Missing native invocation ticket.');
         // next executes Claude's own MCP permissions, approval UI, and server transport.
-        return await next({...e, _delm: {socket: run.ready.socket, ticket}});
+        // The input goes on exactly as the model wrote it: Claude refuses a call
+        // whose input changed after its permission review. The host sends the
+        // sidecar this call's id, and the runtime serves only the reservation
+        // made under that id.
+        return await next(e);
       } catch (error) {
         return {deny: 'DeLM refused this coordination call: ' + String(error.message || error)};
       } finally {
@@ -893,6 +928,9 @@ export function register(on) {
       return {deny: 'DeLM could not record this native command: ' + String(error.message || error)};
     }
   });
+
+  on('classic.PostToolUse', deliverBoardMessages);
+  on('classic.PostToolUseFailure', deliverBoardMessages);
 
   on('classic.SubagentStop', async ($, e, next) => {
     const run = await eventRun($, e.agent_id);

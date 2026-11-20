@@ -101,6 +101,15 @@ class QualificationTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "mismatched"):
             package_release.verify_claude_qualification(metadata)
 
+    def test_a_resumed_peer_is_not_counted_as_another_fork(self):
+        resumed = next(row for row in self.events if row["event"] == "spawn" and row["agent"] == "peer-1")
+        self.events.append(dict(resumed, at=200, resume=True))
+        report = self.inspect()
+        self.assertTrue(report["exactly_two_native_forks"])
+        self.assertTrue(report["passed"])
+        self.events.append(dict(resumed, at=210, agent="peer-3"))
+        self.assertFalse(self.inspect()["exactly_two_native_forks"])
+
     def test_missing_peer_or_unrelated_peer_identity_fails(self):
         self.events.remove(self.peer(2))
         self.assertFalse(self.inspect()["passed"])

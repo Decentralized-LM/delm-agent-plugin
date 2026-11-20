@@ -583,6 +583,7 @@ mod tests {
             temp.path(),
             &temp.path().join("baseline"),
             [temp.path().join("worker1"), temp.path().join("worker2")],
+            crate::mode::Mode::Classic,
         )
         .unwrap();
         let saved = json!({"version":1,"host":"claude","session_id":"session","sequence":3,"revision":1,

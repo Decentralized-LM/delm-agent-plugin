@@ -104,8 +104,8 @@ test('a second task with an open title is detected regardless of case, spacing o
 
 test('the development copy of the worker policy matches the shared policy the build stages', () => {
   const here = new URL('.', import.meta.url).pathname;
-  assert.equal(readFileSync(here + '../worker.md', 'utf8'), readFileSync(here + '../../../plugin/worker.md', 'utf8'),
-    'hosts/pi/worker.md drifted from plugin/worker.md; copy plugin/worker.md over it');
+  assert.equal(readFileSync(here + '../worker.md', 'utf8'), readFileSync(here + '../../../plugin/worker-classic.md', 'utf8'),
+    'hosts/pi/worker.md drifted from plugin/worker-classic.md; copy plugin/worker-classic.md over it');
 });
 
 test('billing refusals and real 404s are account errors; a 404 inside a 5xx body is not', () => {

@@ -1,6 +1,6 @@
 # Architecture
 
-DeLM adds parallel execution to an explicitly requested Codex or Claude Code task. Two peers contribute to one result through a shared task queue, publications, and recorded checks.
+DeLM adds parallel execution to an explicitly requested Codex or Claude Code task. Two peers contribute to one result through a shared task queue, publications, and recorded checks. By default the peers collaborate with SpecLM; `--classic` selects the DeLM behavior of earlier releases. See [collaboration modes](#collaboration-modes).
 
 ```mermaid
 flowchart LR
@@ -20,9 +20,10 @@ flowchart LR
 
 | Area | Responsibility |
 | --- | --- |
-| `plugin/worker.md` | Shared collaboration instructions for both hosts. |
-| `src/board/`, `src/evidence.rs`, `src/completion.rs`, `src/services.rs` | Task ownership, contributions, observed checks, completion, and preview coordination. |
-| `src/workspace/`, `src/run/state.rs`, `src/supervisor.rs` | Project capture, delivery, recovery, durable ownership, and process checks. |
+| `plugin/worker.md`, `plugin/worker-classic.md` | Collaboration instructions for SpecLM and for classic DeLM, shared by the hosts. |
+| `src/mode.rs` | The run's collaboration mode and how the run command selects it. |
+| `src/board/`, `src/evidence.rs`, `src/completion.rs`, `src/services.rs` | Task ownership, contributions, observed checks, completion, and preview coordination. For SpecLM, `board/versions.rs` records file versions and merges imports, and `board/messages.rs` queues and renders board messages. |
+| `src/workspace/`, `src/run/state.rs`, `src/supervisor.rs` | Project capture, delivery, recovery, durable ownership, and process checks. `workspace/text.rs` performs three-way merges and diffs through Git. |
 | `hooks/`, `skills/`, `src/run/`, `src/workers.rs`, `src/worker_tools.rs` | Codex hooks, skill, native app-server execution, and coordination transport. |
 | `hosts/claude/`, `src/claude/` | Claude skills, plugin module, native MCP sidecar, and lifecycle controller. |
 | `hosts/pi/` | Pi extensions (parent and worker), RPC worker supervision, and the ticket bridge; the controller and sidecar are shared with Claude through `delm pi`. |
@@ -51,9 +52,41 @@ This launch turn is necessary in the qualified Auto permission mode: a plugin-or
 
 User updates follow one delivery path per peer. Active peers receive native session append with plugin provenance, then a fresh native turn before acknowledging the new revision. This prevents an already captured model input from being treated as if it contained a later update. SendMessage resumes peers under their existing identities; a peer bound after an update receives the cumulative request before acknowledging it. Pending delivery prevents stale completion from ending the run.
 
-The official MCP sidecar starts no workers when loaded. Middleware reserves a one-use ticket bound to the native worker, turn, request revision, tool name, and exact arguments. It then calls the native tool path, including permissions and approvals. Only the approved MCP invocation can consume that ticket. Duplicate, modified, stale, and unbound requests cannot mutate the board. A failed bridge does not authorize a fallback tool call.
+The official MCP sidecar starts no workers when loaded. Middleware reserves a one-use ticket bound to the native worker, turn, request revision, tool name, exact arguments, and the call's native identity. It then calls the native tool path with the input unchanged, including permissions and approvals. The host names the call to the sidecar in the request's metadata, and only that approved MCP invocation can consume the ticket. Duplicate, modified, stale, and unbound requests cannot mutate the board. A failed bridge does not authorize a fallback tool call.
 
 `src/claude/controller.rs` owns lifecycle state; `src/claude/mod.rs` supplies the authenticated local control transport and MCP sidecar. The board, services, workspace capture, delivery, evidence validation, and `plugin/worker.md` policy are shared with Codex. Native wire events remain in their host adapters. See [native Claude integration](claude-integration.md) for the qualification boundary.
+
+## Collaboration modes
+
+A run has one mode, chosen when it starts and recorded with the run.
+
+| Mode | Selected by | Worker policy |
+| --- | --- | --- |
+| SpecLM | `$delm:run <task>` in Codex, `/delm:run <task>` in Claude Code | `plugin/worker.md` |
+| Classic DeLM | `--classic` as the first word after the run command | `plugin/worker-classic.md` |
+
+`--classic` is recognized only as the first word of the arguments. Both hosts pass the arguments to the runtime as typed, and `src/mode.rs` separates the mode from the task. A run saved by an earlier release has no recorded mode and is treated as classic. Pi runs classic DeLM.
+
+### SpecLM
+
+SpecLM lets a peer build on its peer's unfinished work instead of waiting for the finished result, and revises that work when the draft changes instead of redoing it.
+
+- **Drafts.** A peer publishes its output as soon as it builds and states what remains in the publication's `unfinished` field. The other peer imports the latest publication and builds on it.
+- **File versions.** Each file in a publication is a version. The board records the publication its author held for that path as the version's parent, and records which publication each worker holds for each path after publishing or importing it.
+- **Merging imports.** `delm_apply` decides each file separately. A file the worker has not changed is replaced. A file whose copy already descends from the incoming version, or whose incoming version changed nothing since the two diverged, is kept. When both sides changed, the board merges the worker's copy with the incoming version against their common ancestor, or against the starting project state when they share no published version. A file whose changes overlap, a deletion, or a file that is not text is left unchanged and reported as a conflict with its regions or the reason. Files that were written or merged are installed even when another file conflicts.
+- **Board messages.** When a peer creates a task, reports a failure, or publishes a new version of a file the other peer holds, the board queues a message for that peer. A worker that imports an older version is told when its peer has already published a newer one. A message is rendered when it is delivered, against the versions the recipient holds at that moment, and one with nothing new is dropped. A version message carries a unified diff from the held version, with each hunk named by its enclosing definition. One file's diff is limited to 80 lines and one delivery to 400.
+- **Delivery.** Each host hands a worker its messages after one of that worker's tool calls. Codex steers the worker's active turn when a tool item completes. Claude Code returns the messages as additional context from its post-tool-use events. Delivery never fails a tool call, and messages that could not be delivered stay queued. A worker that has declared the whole result complete receives no further messages in that turn. A worker waiting for a dependency is resumed when the board has messages for it.
+- **Failures.** A peer that finds a failure in the other's work publishes it with the `failure` field of `delm_publish`, attaching its fix when it has one. The other peer is told at once and can import the fix.
+
+The worker policy states the matching rules: divide work by function, publish drafts early, split a peer's unstarted work instead of waiting, test only your own changes, and run the full check once on the assembled result.
+
+### Classic DeLM
+
+Classic runs behave as earlier releases did. `delm_apply` imports whole files and refuses the import when a local file diverged from the baseline and every published version. The board records no file versions and sends no messages; a peer learns about changes from the board returned by its own coordination calls, or when the runtime resumes it from a declared wait.
+
+### Tool definitions
+
+Codex workers receive the tool definitions for their run's mode. The SpecLM definitions add `failure` to `delm_publish` and describe the merging import. Claude Code's MCP sidecar lists its tools before any run exists, so it always lists the SpecLM definitions, and a classic run accepts the same calls. Pi lists the classic definitions.
 
 ## Workspaces and coordination
 
@@ -67,7 +100,7 @@ Both workers claim useful implementation work and expose follow-on tasks. Claims
 
 Compact board responses include collection totals and truncation indicators. `delm_list` provides bounded worker discovery with cursors and optional task filters; it does not expand every record into every turn. A request revision change invalidates old cursors, and changed task ownership invalidates filtered task cursors. Stable task display numbers are separate from event-backed mutation IDs. Task dependencies refer to immutable publications.
 
-Codex matches each per-worker MCP request against its native call, thread, turn, revision, tool, and arguments. Claude uses the one-use native invocation tickets described above. Neither adapter trusts a worker identity supplied by the model. SQLite transactions protect queue mutations and retries. Publications freeze selected files. Imports reject incompatible local edits rather than overwriting them.
+Codex matches each per-worker MCP request against its native call, thread, turn, revision, tool, and arguments. Claude uses the one-use native invocation tickets described above. Neither adapter trusts a worker identity supplied by the model. SQLite transactions protect queue mutations and retries. Publications freeze selected files. An import never overwrites local edits: SpecLM merges them with the incoming version, and classic DeLM refuses the import.
 
 ## Verification and previews
 

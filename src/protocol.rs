@@ -22,6 +22,9 @@ pub struct StartRequest {
     #[serde(default = "default_seconds")]
     pub seconds: u64,
     pub policy: Value,
+    /// Requests recorded before SpecLM have no mode and ran classic DeLM.
+    #[serde(default = "crate::mode::Mode::before_speclm")]
+    pub mode: crate::mode::Mode,
 }
 fn openai() -> String {
     "openai".into()

@@ -358,7 +358,7 @@ mod tests {
             std::fs::create_dir(path).unwrap();
         }
         let manifest = workspace::manifest(&baseline).unwrap();
-        let mut board = Board::open(&run, &baseline, workers).unwrap();
+        let mut board = Board::open(&run, &baseline, workers, crate::mode::Mode::Classic).unwrap();
         for worker in 1..=2 {
             let path = board.worker_path(worker).unwrap().to_path_buf();
             assert!(

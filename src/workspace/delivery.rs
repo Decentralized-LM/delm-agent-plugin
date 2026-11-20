@@ -296,33 +296,6 @@ fn stage_entry(source: &Path, relative: &str, entry: &FileEntry, target: &Path) 
     Ok(())
 }
 
-fn text_merge(base: &Path, current: &Path, candidate: &Path) -> Result<Option<Vec<u8>>> {
-    for path in [base, current, candidate] {
-        if fs::metadata(path)?.len() > 8 * 1024 * 1024 {
-            return Ok(None);
-        }
-        let content = fs::read(path)?;
-        if content.contains(&0) || std::str::from_utf8(&content).is_err() {
-            return Ok(None);
-        }
-    }
-    let mut command = git::command();
-    command
-        .args(["merge-file", "--stdout", "--"])
-        .arg(current)
-        .arg(base)
-        .arg(candidate);
-    let output = git::execute(command, None)?;
-    match output.status.code() {
-        Some(0) => Ok(Some(output.stdout)),
-        Some(1..=127) => Ok(None),
-        _ => bail!(
-            "three-way merge failed: {}",
-            String::from_utf8_lossy(&output.stderr)
-        ),
-    }
-}
-
 fn same_metadata(a: &FileEntry, b: &FileEntry) -> bool {
     a.kind == b.kind
         && a.mode == b.mode
@@ -510,7 +483,7 @@ fn deliver_internal(
                     &original_copy,
                 )?;
                 if let Some(merged) =
-                    text_merge(&prepared.baseline.join(path), &original_copy, &staged)?
+                    text::merge_files(&prepared.baseline.join(path), &original_copy, &staged)?
                 {
                     if same_metadata(base.unwrap(), desired.unwrap()) {
                         fs::remove_file(&staged)?;

@@ -8,6 +8,7 @@ pub mod diagnostics;
 pub mod evidence;
 pub(crate) mod inputs;
 pub mod lifecycle;
+pub mod mode;
 pub mod package;
 pub mod protocol;
 pub mod run;

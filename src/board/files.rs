@@ -3,7 +3,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::ffi::{CString, OsStr};
 use std::fs::{self, File, OpenOptions};
-use std::io::{Read, Seek, SeekFrom};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::os::fd::{AsRawFd, FromRawFd};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Component, Path, PathBuf};
@@ -195,6 +195,63 @@ impl Root {
         let mut bytes = Vec::new();
         file.take(length).read_to_end(&mut bytes)?;
         Ok(bytes)
+    }
+
+    /// The bytes of a regular file at a version the caller already observed.
+    /// `limit` bounds what is read into memory.
+    pub fn read(&self, relative: &str, expected: &FileVersion, limit: u64) -> Result<Vec<u8>> {
+        ensure!(expected.bytes <= limit, "file is too large to read");
+        let file = self
+            .open_file(relative)?
+            .context("file disappeared before it was read")?;
+        let mut bytes = Vec::new();
+        file.take(expected.bytes + 1).read_to_end(&mut bytes)?;
+        ensure!(
+            bytes.len() as u64 == expected.bytes
+                && format!("{:x}", Sha256::digest(&bytes)) == expected.sha256,
+            "file changed while it was read"
+        );
+        Ok(bytes)
+    }
+
+    /// Store `content` in this object root as a new immutable object.
+    pub fn store(&self, object: &str, content: &[u8], executable: u32) -> Result<FileVersion> {
+        ensure!(
+            uuid::Uuid::parse_str(object).is_ok(),
+            "invalid object reference"
+        );
+        self.verify()?;
+        let name = CString::new(object)?;
+        let fd = unsafe {
+            libc::openat(
+                self.directory.as_raw_fd(),
+                name.as_ptr(),
+                libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                0o600 as libc::c_uint,
+            )
+        };
+        ensure!(
+            fd >= 0,
+            "create board object: {}",
+            std::io::Error::last_os_error()
+        );
+        let mut file = unsafe { File::from_raw_fd(fd) };
+        file.write_all(content)?;
+        ensure!(
+            unsafe { libc::fchmod(file.as_raw_fd(), 0o400) } == 0,
+            "make board object read only: {}",
+            std::io::Error::last_os_error()
+        );
+        file.sync_all()?;
+        self.directory.sync_all()?;
+        let mut stored = self.version(object)?.context("stored object disappeared")?;
+        ensure!(
+            stored.bytes == content.len() as u64
+                && stored.sha256 == format!("{:x}", Sha256::digest(content)),
+            "stored object differs from its content"
+        );
+        stored.executable = executable;
+        Ok(stored)
     }
 
     pub fn install(

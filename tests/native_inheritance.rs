@@ -186,7 +186,7 @@ async fn native_fork_preserves_saved_skill_tools_and_approval_policy() {
         .unwrap();
     let mut gateway =
         delm::worker_tools::Gateway::start(&uuid::Uuid::new_v4().to_string()).unwrap();
-    let mut coordination_config = gateway.config(0).unwrap();
+    let mut coordination_config = gateway.config(0, delm::mode::Mode::Classic).unwrap();
     coordination_config["command"] = json!(env!("CARGO_BIN_EXE_delm"));
     let (method, params) = worker_thread_request(
         &request,

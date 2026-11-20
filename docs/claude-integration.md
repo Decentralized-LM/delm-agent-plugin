@@ -1,6 +1,6 @@
 # Native Claude Code integration
 
-Claude Code and Codex share DeLM's worker policy, task board, contribution format, check receipts, service ownership, workspace preparation, and guarded delivery. Each host supplies native execution and lifecycle events. Claude's resources live in `hosts/claude/`; its controller and transport live in `src/claude/`.
+Claude Code and Codex share DeLM's worker policies, task board, contribution format, check receipts, service ownership, workspace preparation, and guarded delivery. Each host supplies native execution and lifecycle events. Claude's resources live in `hosts/claude/`; its controller and transport live in `src/claude/`.
 
 ## Native execution
 
@@ -10,13 +10,23 @@ The parent launch turn is deliberate. On Claude Code 2.1.289 in Auto mode, direc
 
 ## Coordination and permissions
 
-The official `.mcp.json` sidecar exposes DeLM's common coordination tools. Loading the plugin starts this lightweight transport, not a team. A native tool-call hook reserves a one-use ticket for the observed agent, turn, revision, tool, and exact arguments. It then calls `next` so Claude performs its own tool permissions, approvals, and MCP dispatch. The sidecar can consume only that matching ticket. It cannot trust worker identities supplied by the model.
+The official `.mcp.json` sidecar exposes DeLM's common coordination tools. Loading the plugin starts this lightweight transport, not a team. A native tool-call hook reserves a one-use ticket for the observed agent, turn, revision, tool, exact arguments, and the call's native identity. It then calls `next` with the input unchanged, so Claude performs its own tool permissions, approvals, and MCP dispatch on exactly what the model wrote. Claude Code refuses a call whose input a hook changed after its permission review, so the hook adds nothing to it. The host sends the call's identity to the sidecar with the request, and the sidecar asks the run that reserved that call to serve it. Only the matching reservation can be consumed, and only once. The sidecar cannot trust worker identities supplied by the model.
 
 Board transfers remain confined to the prepared private copies. These are additional MCP capabilities, with their own native permissions; native Read or Edit deny rules are not an operating-system sandbox around plugin code. Ordinary worker tools keep their host permission handling. This is a trusted local development plugin.
 
 Native Bash observations supply check evidence. Claude's interface exposes a tool result reference and completion state, not a numeric exit code. DeLM records that distinction. Missing, interrupted, timed-out, and background outcomes cannot qualify a completed check. Relevant file changes invalidate shared evidence.
 
 Shared checks validate their explicitly named input files independently of the source and artifacts selected for delivery. An installed dependency can be a valid check input without being copied to the original project. Inputs are rechecked after shutdown and before first delivery, including during recovery using saved native file permissions. A retry of an already completed delivery uses its saved journal and preserves later user edits.
+
+## Collaboration mode and board messages
+
+`/delm:run <task>` runs SpecLM and `/delm:run --classic <task>` runs classic DeLM. The module passes the arguments to the runtime as typed. The runtime reads the mode, records it with the run, and returns it with the task in the launch contract. The module then gives both forks `hooks/worker.md` for SpecLM or `hooks/worker-classic.md` for classic DeLM. A run restored from a record without a mode is classic.
+
+In a SpecLM run, the module handles the host's `classic.PostToolUse` and `classic.PostToolUseFailure` events for each DeLM peer. After a peer's tool call, it asks the controller for that peer's undelivered board messages, confirms the delivery, and returns the messages as additional context for the tool result. The controller serves them only to the peer's own active turn and keeps them queued until the confirmation arrives, so a lost reply shows them again instead of never. A peer that has declared the whole result complete receives no further messages in that turn. The module calls `next` first, so hooks from the user's settings still run. A failed request leaves the tool result unchanged and the messages queued. Classic runs make no such request.
+
+A peer that is waiting for a dependency is resumed when the board has messages for it, such as a failure its peer reported, and receives them after its first tool call.
+
+The MCP sidecar lists its tools before any run exists. Claude Code therefore always shows the SpecLM tool definitions, and a classic run accepts the same calls. See [collaboration modes](architecture.md#collaboration-modes) for what the board does in each mode.
 
 ## Lifecycle and delivery
 

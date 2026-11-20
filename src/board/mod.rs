@@ -3,12 +3,19 @@
 //! Actor identities and request revisions come from the runtime. Model arguments
 //! never select a workspace or a destination. Large bodies remain in immutable
 //! COW objects and are read only through explicit expansion or import.
+//!
+//! A board runs in one [`Mode`]. In SpecLM it also records file versions
+//! (`versions`), merges imports, and queues messages for the peer (`messages`).
+//! A classic board does none of that and writes none of that state.
 
 mod checks;
 pub(crate) use checks::CompletionChecks;
 mod discovery;
 mod files;
+mod messages;
+pub use messages::Delivery;
 pub(crate) mod reader;
+mod versions;
 
 use anyhow::{Context, Result, bail, ensure};
 use fs2::FileExt;
@@ -21,6 +28,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use crate::evidence::{FilesystemAccess, FilesystemScope};
+use crate::mode::Mode;
 use files::{FileVersion, Root};
 
 const VIEW_LIMIT: i64 = 24;
@@ -37,6 +45,9 @@ pub(crate) struct WaitCursor {
 pub struct Board {
     db: Connection,
     lock: File,
+    mode: Mode,
+    /// The board's private state directory, also used for temporary text files.
+    scratch: PathBuf,
     objects: Root,
     baseline: Root,
     workers: [Root; 2],
@@ -44,7 +55,12 @@ pub struct Board {
 }
 
 impl Board {
-    pub fn open(run_dir: &Path, baseline: &Path, workers: [PathBuf; 2]) -> Result<Self> {
+    pub fn open(
+        run_dir: &Path,
+        baseline: &Path,
+        workers: [PathBuf; 2],
+        mode: Mode,
+    ) -> Result<Self> {
         let run = fs::canonicalize(run_dir).context("open run directory")?;
         let baseline = Root::open(baseline)?;
         let workers = [Root::open(&workers[0])?, Root::open(&workers[1])?];
@@ -100,13 +116,18 @@ impl Board {
                  CREATE TABLE IF NOT EXISTS publications (id INTEGER PRIMARY KEY, worker INTEGER NOT NULL, revision INTEGER NOT NULL, body TEXT NOT NULL);
                  CREATE TABLE IF NOT EXISTS publication_files (publication INTEGER NOT NULL REFERENCES publications(id), path TEXT NOT NULL, version TEXT NOT NULL, PRIMARY KEY(publication,path));
                  CREATE TABLE IF NOT EXISTS check_snapshots (id INTEGER PRIMARY KEY, worker INTEGER NOT NULL, revision INTEGER NOT NULL, body TEXT NOT NULL);
-                 CREATE TABLE IF NOT EXISTS check_receipts (id INTEGER PRIMARY KEY, worker INTEGER NOT NULL, revision INTEGER NOT NULL, body TEXT NOT NULL);"
+                 CREATE TABLE IF NOT EXISTS check_receipts (id INTEGER PRIMARY KEY, worker INTEGER NOT NULL, revision INTEGER NOT NULL, body TEXT NOT NULL);
+                 CREATE TABLE IF NOT EXISTS version_parents (publication INTEGER NOT NULL REFERENCES publications(id), path TEXT NOT NULL, parent INTEGER NOT NULL REFERENCES publications(id), PRIMARY KEY(publication,path));
+                 CREATE TABLE IF NOT EXISTS holdings (worker INTEGER NOT NULL, path TEXT NOT NULL, publication INTEGER NOT NULL REFERENCES publications(id), PRIMARY KEY(worker,path));
+                 CREATE TABLE IF NOT EXISTS messages (id INTEGER PRIMARY KEY AUTOINCREMENT, recipient INTEGER NOT NULL, kind TEXT NOT NULL, subject INTEGER NOT NULL, delivered INTEGER NOT NULL DEFAULT 0);"
             )?;
             let object_dir = state.join("objects");
             create_owned_dir(&object_dir)?;
             Ok(Self {
                 db,
                 lock: lock.try_clone()?,
+                mode,
+                scratch: state.clone(),
                 objects: Root::open(&object_dir)?,
                 baseline,
                 workers,
@@ -477,6 +498,9 @@ impl Board {
             "delm_complete" => complete(&tx, worker, args)?,
             _ => bail!("unknown coordination tool: {name}"),
         };
+        if self.mode == Mode::SpecLm {
+            record_for_peer(&tx, worker, name, &result)?;
+        }
         let response = json!({"result": result, "board": view(&tx)?});
         tx.execute(
             "INSERT INTO requests(worker,key,name,digest,state,response) VALUES (?,?,?,?,'done',?)",
@@ -526,13 +550,17 @@ impl Board {
             };
             manifests.push(json!({"path": path, "base": base, "result": result, "object": object}));
         }
-        Ok(
-            json!({"summary": summary, "files": manifests, "dependencies": dependencies,
+        let mut body = json!({"summary": summary, "files": manifests, "dependencies": dependencies,
             "interfaces": optional_string(args, "interfaces", 8192)?,
             "unfinished": optional_string(args, "unfinished", 8192)?,
             "checks": checks(args)?, "bytes": bytes,
-            "author_attempt": 1}),
-        )
+            "author_attempt": 1});
+        // Recorded only when stated, so other publications keep their shape.
+        let failure = optional_string(args, "failure", 2048)?;
+        if !failure.is_empty() {
+            body["failure"] = json!(failure);
+        }
+        Ok(body)
     }
 
     fn publication(&self, id: i64) -> Result<Value> {
@@ -651,6 +679,22 @@ impl Board {
     }
 
     fn apply(&mut self, worker: usize, key: &str, digest: &str, args: &Value) -> Result<Value> {
+        match self.mode {
+            Mode::SpecLm => self.apply_merging(worker, key, digest, args),
+            Mode::Classic => self.apply_whole_files(worker, key, digest, args),
+        }
+    }
+
+    /// Classic import: every selected file is replaced, or the whole import is
+    /// refused when a local file diverged from the baseline and every
+    /// published version.
+    fn apply_whole_files(
+        &mut self,
+        worker: usize,
+        key: &str,
+        digest: &str,
+        args: &Value,
+    ) -> Result<Value> {
         let id = positive_id(args, "publication_id")?;
         let publication = self.publication(id)?;
         let mut selected = select_files(&publication, args)?;
@@ -723,7 +767,25 @@ impl Board {
         let tx = self
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let result = json!({"publication_id": detail["publication_id"], "paths": imported, "confirmed": true});
+        let mut result = json!({"publication_id": detail["publication_id"], "paths": imported, "confirmed": true});
+        // A merging import journals what it decided for every file and which
+        // paths the worker holds afterwards.
+        if let Some(held) = detail["held"].as_array() {
+            let publication = detail["publication_id"]
+                .as_i64()
+                .context("invalid import journal")?;
+            for path in held {
+                let path = path.as_str().context("invalid import journal path")?;
+                versions::hold(&tx, worker, path, publication)?;
+                messages::queue_newer_version(&tx, worker, path, publication)?;
+            }
+            // Confirmed means every selected file is now in the worker's
+            // project; a conflict leaves its file as it was.
+            let conflicts = &detail["conflicts"];
+            result["confirmed"] = json!(conflicts.as_object().is_none_or(|map| map.is_empty()));
+            result["decisions"] = detail["decisions"].clone();
+            result["conflicts"] = conflicts.clone();
+        }
         event(&tx, worker, "apply", &result)?;
         let response = json!({"result": result, "board": view(&tx)?});
         tx.execute(
@@ -733,6 +795,34 @@ impl Board {
         tx.commit()?;
         Ok(response)
     }
+}
+
+/// SpecLM bookkeeping for a mutation that just succeeded, in its transaction:
+/// record the versions of a new publication, and queue what the peer should
+/// be told about new tasks and publications.
+fn record_for_peer(tx: &Transaction<'_>, worker: usize, name: &str, result: &Value) -> Result<()> {
+    match name {
+        "delm_task_create" => {
+            messages::queue_task(tx, worker, positive_id(result, "task_id")?)?;
+        }
+        "delm_task_split" => {
+            for created in result["created"].as_array().into_iter().flatten() {
+                messages::queue_task(tx, worker, positive_id(created, "task_id")?)?;
+            }
+        }
+        "delm_publish" => {
+            let id = positive_id(result, "publication_id")?;
+            let body: String =
+                tx.query_row("SELECT body FROM publications WHERE id=?", [id], |r| {
+                    r.get(0)
+                })?;
+            let body: Value = serde_json::from_str(&body)?;
+            versions::record_publication(tx, worker, id, &body)?;
+            messages::queue_publication(tx, worker, id, &body)?;
+        }
+        _ => {}
+    }
+    Ok(())
 }
 
 fn create_owned_dir(path: &Path) -> Result<()> {
@@ -1154,7 +1244,9 @@ fn view(db: &Connection) -> Result<Value> {
     let mut publication_query =
         db.prepare("SELECT id,worker,revision,body FROM publications ORDER BY id DESC LIMIT ?")?;
     let publications=publication_query.query_map([VIEW_LIMIT], |r|Ok((r.get::<_,i64>(0)?,r.get::<_,usize>(1)?,r.get::<_,u64>(2)?,r.get::<_,String>(3)?)))?
-        .map(|row| -> Result<Value> {let(id,worker,revision,body)=row?;let body:Value=serde_json::from_str(&body)?;Ok(json!({"publication_id":id,"worker":worker,"revision":revision,"summary":body["summary"],"files":body["files"].as_array().unwrap().len(),"dependencies":body["dependencies"],"unfinished":compact(&body["unfinished"],512)}))}).collect::<Result<Vec<_>>>()?;
+        .map(|row| -> Result<Value> {let(id,worker,revision,body)=row?;let body:Value=serde_json::from_str(&body)?;let mut entry=json!({"publication_id":id,"worker":worker,"revision":revision,"summary":body["summary"],"files":body["files"].as_array().unwrap().len(),"dependencies":body["dependencies"],"unfinished":compact(&body["unfinished"],512)});
+            if body.get("failure").is_some() { entry["failure"]=json!(compact(&body["failure"],512)); }
+            Ok(entry)}).collect::<Result<Vec<_>>>()?;
     let mut findings_query = db.prepare(
         "SELECT seq,worker,body FROM events WHERE kind='finding' ORDER BY seq DESC LIMIT ?",
     )?;
@@ -1304,8 +1396,9 @@ fn select_files(publication: &Value, args: &Value) -> Result<Vec<Value>> {
         .collect()
 }
 
-/// DynamicToolSpec values sent to the installed native app-server.
-pub fn tool_definitions() -> Vec<Value> {
+/// DynamicToolSpec values sent to the installed native app-server. Classic
+/// definitions are those released before SpecLM, unchanged.
+pub fn tool_definitions(mode: Mode) -> Vec<Value> {
     let text = json!({"type":"string"});
     let bounded_text = |limit: usize, required: bool| {
         json!({"type":"string","minLength":usize::from(required),"maxLength":limit,
@@ -1390,10 +1483,21 @@ pub fn tool_definitions() -> Vec<Value> {
         json!({"idempotency_key":text,"snapshot_id":{"type":"integer","minimum":1},"command_id":text}),
         &["idempotency_key", "snapshot_id", "command_id"],
     );
+    let mut publish = json!({"idempotency_key":text,"summary":text,"paths":strings,"dependencies":publication_ids,"interfaces":text,"unfinished":text,"checks":{"type":"array","items":{}},"large_artifact":{"type":"boolean"}});
+    let publish_description = match mode {
+        Mode::Classic => {
+            "Freeze selected project-relative files or deletions as an immutable contribution. Publish useful partial work early; paths may be empty for an interface or finding. Large artifacts use large_artifact=true (4 GiB limit, otherwise 64 MiB)."
+        }
+        Mode::SpecLm => {
+            publish["failure"] = json!({"type":"string","maxLength":2048,
+                "description":"A failure you observed in your peer's work, shown to your peer with this contribution. Attach your fix as paths when you have one."});
+            "Freeze selected project-relative files or deletions as an immutable contribution. Publish a draft as soon as it builds and state what remains in unfinished; paths may be empty for an interface or finding. Use failure to report a failure in your peer's work. Large artifacts use large_artifact=true (4 GiB limit, otherwise 64 MiB)."
+        }
+    };
     define(
         "delm_publish",
-        "Freeze selected project-relative files or deletions as an immutable contribution. Publish useful partial work early; paths may be empty for an interface or finding. Large artifacts use large_artifact=true (4 GiB limit, otherwise 64 MiB).",
-        json!({"idempotency_key":text,"summary":text,"paths":strings,"dependencies":publication_ids,"interfaces":text,"unfinished":text,"checks":{"type":"array","items":{}},"large_artifact":{"type":"boolean"}}),
+        publish_description,
+        publish,
         &["idempotency_key", "summary", "paths"],
     );
     define(
@@ -1404,7 +1508,14 @@ pub fn tool_definitions() -> Vec<Value> {
     );
     define(
         "delm_apply",
-        "Import selected whole files into your private project. Diverged local edits are refused. Compatible means the current file equals the baseline or a published version. Check integration behavior after importing.",
+        match mode {
+            Mode::Classic => {
+                "Import selected whole files into your private project. Diverged local edits are refused. Compatible means the current file equals the baseline or a published version. Check integration behavior after importing."
+            }
+            Mode::SpecLm => {
+                "Import selected files of a contribution into your private project. Your own edits are never overwritten: they are merged with the incoming version, or the import is refused when this run does not merge. A merging import reports each file: write (replaced), merged (combined with your edits), unchanged or kept (you already have it), or conflict (left as it was, with the reason). Check integration behavior after importing."
+            }
+        },
         json!({"idempotency_key":text,"publication_id":{"type":"integer","minimum":1},"paths":strings}),
         &["idempotency_key", "publication_id"],
     );
@@ -1417,5 +1528,7 @@ pub fn tool_definitions() -> Vec<Value> {
     definitions
 }
 
+#[cfg(test)]
+mod speclm_tests;
 #[cfg(test)]
 mod tests;

@@ -13,7 +13,7 @@ pi install git:github.com/Decentralized-LM/delm-agent-plugin@marketplace
 Then start a new Pi session and run `/delm:run <task>`. Requires macOS, Pi 1.4.0 or later, Git, and a Pi login.
 
 For development, this directory is installed as a local Pi package. Its `bin/delm` runtime, the shared worker policy
-(`worker.md`, staged from the repository's `plugin/worker.md`) and the two extensions are staged by the repository's build script:
+(`worker.md`, staged from the repository's `plugin/worker-classic.md`) and the two extensions are staged by the repository's build script:
 
 ```sh
 ./scripts/build.sh --host pi
