@@ -1553,9 +1553,9 @@ async fn deliver_board_messages(
 }
 
 /// Resume a waiting worker when its dependency is ready, or when the board
-/// has messages for it: a failure its peer reported, a new task, or a new
-/// version of a file it holds. Its messages go with the wake, so it never
-/// waits again without having seen them. Classic boards have no messages.
+/// has messages for it: a failure its peer reported, a new task, or files
+/// its peer published. Its messages go with the wake, so it never waits
+/// again without having seen them. Classic boards have no messages.
 async fn wake_waiting(
     saved: &mut Saved,
     rpc: &RpcClient,

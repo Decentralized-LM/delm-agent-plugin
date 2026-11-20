@@ -1,11 +1,12 @@
 //! SpecLM board messages.
 //!
 //! The board tells a worker what changed without waiting to be asked: a new
-//! task, a failure its peer reported, or a new version of a file it holds.
-//! A message is queued when the change is recorded and rendered when it is
-//! delivered, against the versions the worker holds at that moment, so a
-//! message with nothing new is dropped. The host delivers the rendered text
-//! after one of the worker's tool calls.
+//! task, a failure its peer reported, files its peer published that it has
+//! not imported, or a new version of a file it holds. A message is queued
+//! when the change is recorded and rendered when it is delivered, against the
+//! versions the worker holds at that moment, so a message with nothing new is
+//! dropped. The host delivers the rendered text after one of the worker's
+//! tool calls.
 
 use anyhow::{Context, Result, ensure};
 use fs2::FileExt;
@@ -23,9 +24,11 @@ const DIFF_LINES: usize = 80;
 const DIFF_BYTES: usize = 32 * 1024;
 /// The most lines in one delivery. Later messages are listed by their first line.
 const DELIVERY_LINES: usize = 400;
+/// The most files named in one list. The rest are counted.
+const LISTED_PATHS: usize = 8;
 
 const TASK: &str = "task";
-const VERSION: &str = "version";
+const PUBLICATION: &str = "publication";
 const FAILURE: &str = "failure";
 
 /// Board messages rendered for one worker. The host hands `text` to the
@@ -54,8 +57,9 @@ pub(super) fn queue_task(db: &Connection, author: usize, task: i64) -> Result<()
     queue(db, peer(author), TASK, task)
 }
 
-/// Tell the peer about a publication: always when it reports a failure,
-/// otherwise when it changes a file the peer holds.
+/// Tell the peer about a publication that reports a failure or has files.
+/// Whether its files are news to the peer is decided when the message is
+/// rendered.
 pub(super) fn queue_publication(
     db: &Connection,
     author: usize,
@@ -69,16 +73,14 @@ pub(super) fn queue_publication(
     {
         return queue(db, recipient, FAILURE, publication);
     }
-    for file in body["files"].as_array().context("invalid publication")? {
-        let path = file["path"].as_str().context("invalid publication path")?;
-        let published: Option<FileVersion> = serde_json::from_value(file["result"].clone())?;
-        if let Some(held) = versions::holding(db, recipient, path)?
-            && versions::version(db, held, path)?.as_ref() != Some(&published)
-        {
-            return queue(db, recipient, VERSION, publication);
-        }
+    if body["files"]
+        .as_array()
+        .context("invalid publication")?
+        .is_empty()
+    {
+        return Ok(());
     }
-    Ok(())
+    queue(db, recipient, PUBLICATION, publication)
 }
 
 /// Tell a worker that just took hold of a version when its peer has already
@@ -107,11 +109,11 @@ pub(super) fn queue_newer_version(
     }
     let queued: bool = db.query_row(
         "SELECT EXISTS(SELECT 1 FROM messages WHERE recipient=? AND kind=? AND subject=? AND delivered=0)",
-        params![worker, VERSION, newer],
+        params![worker, PUBLICATION, newer],
         |row| row.get(0),
     )?;
     if !queued {
-        queue(db, worker, VERSION, newer)?;
+        queue(db, worker, PUBLICATION, newer)?;
     }
     Ok(())
 }
@@ -198,7 +200,7 @@ impl Board {
     fn render(&self, worker: usize, kind: &str, subject: i64) -> Result<Option<String>> {
         match kind {
             TASK => self.render_task(worker, subject),
-            VERSION | FAILURE => self.render_publication(worker, subject, kind == FAILURE),
+            PUBLICATION | FAILURE => self.render_publication(worker, subject, kind == FAILURE),
             _ => Ok(None),
         }
     }
@@ -252,19 +254,35 @@ impl Board {
             }
             text
         } else {
-            if paths.is_empty() {
+            let unimported = self.unimported(worker, files)?;
+            if paths.is_empty() && unimported.is_empty() {
                 return Ok(None);
             }
             let unfinished = compact(&publication["unfinished"], 256);
-            let mut text = format!(
-                "Worker {author} published a new version of {}{}, publication {id}. {import}",
-                paths.join(", "),
-                if unfinished.is_empty() {
-                    ""
-                } else {
-                    " [draft]"
+            let draft = if unfinished.is_empty() {
+                ""
+            } else {
+                " [draft]"
+            };
+            let mut text = if paths.is_empty() {
+                format!(
+                    "Worker {author} published {}{draft}, publication {id}.",
+                    listed(&unimported)
+                )
+            } else {
+                let mut text = format!(
+                    "Worker {author} published a new version of {}{draft}, publication {id}.",
+                    paths.join(", ")
+                );
+                if !unimported.is_empty() {
+                    text.push_str(&format!(
+                        " It also has files you have not imported: {}.",
+                        listed(&unimported)
+                    ));
                 }
-            );
+                text
+            };
+            text.push_str(&format!(" {import}"));
             if !unfinished.is_empty() {
                 text.push_str(&format!(" Unfinished: {unfinished}"));
             }
@@ -301,6 +319,28 @@ impl Board {
             changes.push(self.change(worker, path, held, publication)?);
         }
         Ok((paths, changes))
+    }
+
+    /// The files of a publication that `worker` has not imported in any
+    /// version and that differ from the starting project. A deleted file is
+    /// marked.
+    fn unimported(&self, worker: usize, files: &[Value]) -> Result<Vec<String>> {
+        let mut paths = Vec::new();
+        for file in files {
+            let path = file["path"].as_str().context("invalid publication path")?;
+            if versions::holding(&self.db, worker, path)?.is_some() {
+                continue;
+            }
+            let published: Option<FileVersion> = serde_json::from_value(file["result"].clone())?;
+            if published == self.baseline.version(path)? {
+                continue;
+            }
+            paths.push(match published {
+                Some(_) => path.to_owned(),
+                None => format!("{path} (deleted)"),
+            });
+        }
+        Ok(paths)
     }
 
     fn change(&self, worker: usize, path: &str, held: i64, publication: i64) -> Result<String> {
@@ -341,6 +381,20 @@ impl Board {
         }
         Ok(format!("{path}: diff from {from}\n{diff}"))
     }
+}
+
+/// The first `LISTED_PATHS` paths, then how many more there are.
+fn listed(paths: &[String]) -> String {
+    let mut text = paths
+        .iter()
+        .take(LISTED_PATHS)
+        .map(String::as_str)
+        .collect::<Vec<_>>()
+        .join(", ");
+    if paths.len() > LISTED_PATHS {
+        text.push_str(&format!(" and {} more", paths.len() - LISTED_PATHS));
+    }
+    text
 }
 
 /// Number the messages under one heading. Once the delivery is full, later

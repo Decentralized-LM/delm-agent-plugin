@@ -18,7 +18,7 @@ import subprocess
 import time
 
 from build import stage_package
-from verify_native_lifecycle import RPC
+from verify_native_lifecycle import RPC, trusted_hash
 
 
 SOURCE = Path(__file__).resolve().parent.parent
@@ -292,7 +292,7 @@ def main():
         assert len(hooks) == 4 and all(hook["trustStatus"] == "untrusted" for hook in hooks)
         config = (home / "config.toml").read_text()
         for hook in hooks:
-            config += f"\n[hooks.state.{json.dumps(hook['key'])}]\ntrusted_hash = {json.dumps(hook['currentHash'])}\n"
+            config += f"\n[hooks.state.{json.dumps(hook['key'])}]\ntrusted_hash = {json.dumps(trusted_hash(hook))}\n"
         discovery.close()
         (home / "config.toml").write_text(config)
         owner = EvidenceRPC(args.codex, home, root, "parent")

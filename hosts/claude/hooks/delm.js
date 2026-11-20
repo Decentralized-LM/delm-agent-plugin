@@ -76,7 +76,7 @@ async function eventRun($, agentId) {
 }
 
 // SpecLM: after a peer's tool call, hand it the board messages queued for it
-// (a new task, a failure its peer reported, a new version of a file it holds).
+// (a new task, a failure its peer reported, files its peer published).
 // Delivery never fails a tool call; undelivered messages stay queued.
 async function deliverBoardMessages($, e, next) {
   const result = await next(e);

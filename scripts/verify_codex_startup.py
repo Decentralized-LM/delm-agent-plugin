@@ -35,7 +35,7 @@ import time
 from build import PACKAGE_FILES, payload_digest, stage_package
 from install_support import package_files
 from verify_fresh_install import git_state, identity_running, redacted, snapshot
-from verify_native_lifecycle import RPC
+from verify_native_lifecycle import RPC, trusted_hash
 
 SOURCE = Path(__file__).resolve().parent.parent
 STARTUP_CASES = ("scripted", "failure")
@@ -486,7 +486,7 @@ def main():
         discovery.close()
         config = (home / "config.toml").read_text()
         for hook in hooks:
-            config += f'\n[hooks.state.{json.dumps(hook["key"])}]\ntrusted_hash = {json.dumps(hook["currentHash"])}\n'
+            config += f'\n[hooks.state.{json.dumps(hook["key"])}]\ntrusted_hash = {json.dumps(trusted_hash(hook))}\n'
         (home / "config.toml").write_text(config)
         master, slave = pty.openpty()
         fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 34, 115, 0, 0))

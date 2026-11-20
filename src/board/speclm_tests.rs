@@ -377,7 +377,7 @@ fn the_peer_is_told_about_new_tasks_once_and_not_about_tasks_it_took() {
 }
 
 #[test]
-fn a_new_version_reaches_only_a_holder_as_a_diff_and_not_after_it_was_imported() {
+fn a_new_version_reaches_a_holder_as_a_diff_and_not_after_it_was_imported() {
     let (fixture, mut board) = speclm();
     write(
         &fixture,
@@ -386,8 +386,13 @@ fn a_new_version_reaches_only_a_holder_as_a_diff_and_not_after_it_was_imported()
         &BASE.replace("3.14 * r * r", "3.1416 * r * r"),
     );
     let first = publish(&mut board, 1, "first", &["lib.py"]);
-    // Nobody else holds the file yet, so nobody is told.
-    assert!(board.pending_messages(2).unwrap().is_none());
+    // The peer has not imported the file, so it is named without a diff.
+    assert_eq!(
+        messages(&mut board, 2).unwrap(),
+        format!(
+            "DeLM board messages for worker 2 (1):\n1. Worker 1 published lib.py, publication {first}. Import it with delm_apply(publication_id={first})."
+        )
+    );
     apply(&mut board, 2, "import-first", first);
 
     write(
@@ -407,7 +412,7 @@ fn a_new_version_reaches_only_a_holder_as_a_diff_and_not_after_it_was_imported()
     let expected = [
         "DeLM board messages for worker 2 (1):".to_owned(),
         format!(
-            "1. Worker 1 published a new version of lib.py [draft], publication {second}. Import it with delm_apply(publication_id={second}). Unfinished: perimeter still uses 3.14"
+            "1. Worker 1 published a new version of lib.py [draft], publication {second}. It also has files you have not imported: other.py. Import it with delm_apply(publication_id={second}). Unfinished: perimeter still uses 3.14"
         ),
         format!("lib.py: diff from the version you hold (publication {first})"),
         format!("--- publication {first}/lib.py"),
@@ -430,7 +435,7 @@ fn a_new_version_reaches_only_a_holder_as_a_diff_and_not_after_it_was_imported()
         &BASE.replace("3.14 * r * r", "math.tau / 2 * r * r"),
     );
     let third = publish(&mut board, 1, "third", &["lib.py"]);
-    assert_eq!(rows(&board, "messages"), 2);
+    assert_eq!(rows(&board, "messages"), 3);
     apply(&mut board, 2, "import-third", third);
     assert!(board.pending_messages(2).unwrap().is_none());
     let delivered: i64 = board
@@ -439,7 +444,7 @@ fn a_new_version_reaches_only_a_holder_as_a_diff_and_not_after_it_was_imported()
             r.get(0)
         })
         .unwrap();
-    assert_eq!(delivered, 2);
+    assert_eq!(delivered, 3);
 
     // The holder's own later version goes back to the first author.
     let mine = read(&fixture, 2, "lib.py").replace("2 * 3.14 * r", "math.tau * r");
@@ -457,6 +462,66 @@ fn a_new_version_reaches_only_a_holder_as_a_diff_and_not_after_it_was_imported()
         apply(&mut board, 1, "import-fourth", fourth)["decisions"],
         json!({"lib.py":"write"})
     );
+}
+
+#[test]
+fn files_the_peer_has_not_imported_are_announced_by_name_until_it_imports_them() {
+    let (fixture, mut board) = speclm();
+    // A draft of a new file names what is unfinished.
+    write(
+        &fixture,
+        1,
+        "parser.py",
+        "def parse(text):\n    return []\n",
+    );
+    let draft = board
+        .call(1, "delm_publish", json!({"idempotency_key":"draft","summary":"Parser draft","paths":["parser.py"],"unfinished":"error recovery"}))
+        .unwrap()["result"]["publication_id"]
+        .as_i64()
+        .unwrap();
+    assert_eq!(
+        messages(&mut board, 2).unwrap(),
+        format!(
+            "DeLM board messages for worker 2 (1):\n1. Worker 1 published parser.py [draft], publication {draft}. Import it with delm_apply(publication_id={draft}). Unfinished: error recovery"
+        )
+    );
+
+    // A long list is cut, a file equal to the starting project is left out,
+    // and a deletion is marked.
+    let names: Vec<String> = (0..10).map(|index| format!("part{index}.py")).collect();
+    for name in &names {
+        write(&fixture, 1, name, "ready = True\n");
+    }
+    let mut paths: Vec<&str> = names.iter().map(String::as_str).collect();
+    paths.push("lib.py");
+    let many = publish(&mut board, 1, "many", &paths);
+    let text = messages(&mut board, 2).unwrap();
+    assert!(text.contains(&format!(
+        "part7.py and 2 more, publication {many}. Import it with delm_apply(publication_id={many})."
+    )));
+    assert!(!text.contains("lib.py"));
+    fs::remove_file(fixture.workers[0].join("lib.py")).unwrap();
+    let removed = publish(&mut board, 1, "removed", &["lib.py"]);
+    assert!(
+        messages(&mut board, 2)
+            .unwrap()
+            .ends_with(&format!(
+                "1. Worker 1 published lib.py (deleted), publication {removed}. Import it with delm_apply(publication_id={removed})."
+            ))
+    );
+
+    // Files imported before delivery are no longer news.
+    write(
+        &fixture,
+        1,
+        "printer.py",
+        "def show(tree):\n    return ''\n",
+    );
+    let printer = publish(&mut board, 1, "printer", &["printer.py"]);
+    apply(&mut board, 2, "import-printer", printer);
+    assert!(board.pending_messages(2).unwrap().is_none());
+    // The author is never told about its own publication.
+    assert!(board.pending_messages(1).unwrap().is_none());
 }
 
 #[test]
@@ -505,7 +570,13 @@ fn a_version_that_restores_older_content_is_new_but_one_that_changes_nothing_is_
     messages(&mut board, 1);
     fs::write(fixture.workers[0].join("notes.txt"), "done\n").unwrap();
     let again = publish(&mut board, 1, "again", &["lib.py", "notes.txt"]);
-    assert!(board.pending_messages(2).unwrap().is_none());
+    // Only the file the holder has not imported is announced.
+    assert_eq!(
+        messages(&mut board, 2).unwrap(),
+        format!(
+            "DeLM board messages for worker 2 (1):\n1. Worker 1 published notes.txt, publication {again}. Import it with delm_apply(publication_id={again})."
+        )
+    );
     let result = apply(&mut board, 2, "import-again", again);
     assert_eq!(
         result["decisions"],
@@ -554,8 +625,14 @@ fn a_worker_that_imports_an_older_version_is_told_about_the_newer_one() {
         &BASE.replace("3.14 * r * r", "math.pi * r * r"),
     );
     let second = publish(&mut board, 1, "second", &["lib.py"]);
-    // Nobody held the file when the newer version was published.
-    assert!(board.pending_messages(2).unwrap().is_none());
+    // Both publications are announced before the peer imports either.
+    let text = messages(&mut board, 2).unwrap();
+    assert!(text.contains(&format!(
+        "1. Worker 1 published lib.py, notes.txt, publication {first}."
+    )));
+    assert!(text.contains(&format!(
+        "2. Worker 1 published lib.py, publication {second}."
+    )));
     apply(&mut board, 2, "import-first", first);
     let text = messages(&mut board, 2).unwrap();
     assert!(text.contains(&format!(

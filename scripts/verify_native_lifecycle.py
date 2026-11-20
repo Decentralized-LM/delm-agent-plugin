@@ -38,6 +38,16 @@ def alive(pid):
         return False
 
 
+def trusted_hash(hook):
+    """The value Codex's hook review stores for a listed hook.
+
+    Codex 0.169 lists `currentHash` as the hook's hash, a slash, and a second
+    hash, and marks the hook trusted when the first is stored. Earlier versions
+    list the hook's hash alone.
+    """
+    return hook["currentHash"].split("/")[0]
+
+
 class RPC:
     def __init__(self, codex, home, root, label):
         self.root = root
@@ -212,7 +222,7 @@ code_mode = false
         installed = Path(hooks[0]["sourcePath"]).parent.parent / "bin/delm"
         # Test-only simulation of explicit /hooks review. Never changes a real home.
         for hook in hooks:
-            config += f"\n[hooks.state.{json.dumps(hook['key'])}]\ntrusted_hash = {json.dumps(hook['currentHash'])}\n"
+            config += f"\n[hooks.state.{json.dumps(hook['key'])}]\ntrusted_hash = {json.dumps(trusted_hash(hook))}\n"
         discovery.close()
         (home / "config.toml").write_text(config)
         owner = RPC(args.codex, home, root, "owner")

@@ -128,7 +128,7 @@ DeLM builds on **Decentralized Multi-Agent Systems with Shared Context**. See th
 
 SpecLM, the default way agents collaborate in this plugin, is described in **Breaking the Dependency Wall: Scaling Agent Swarms via Speculative Execution**.
 
-Development of the Codex and Claude Code plugins was led by [Jerry Gu](https://github.com/jerry2247) with assistance from [Aadi Chauhan](https://github.com/aadcha) and [Yuzhen Mao](https://github.com/yuzhenmao).
+Development of the Codex and Claude Code plugins was led by [Jerry Gu](https://github.com/jerry2247) with assistance from [Aadi Chauhan](https://github.com/aadcha) and mentorship from [Yuzhen Mao](https://github.com/yuzhenmao).
 
 ## Contributors
 

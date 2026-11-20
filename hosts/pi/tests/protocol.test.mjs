@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {readFileSync} from 'node:fs';
+import {fileURLToPath} from 'node:url';
 import {commandOutcome, coordinationTool, decodeLines, duplicateTask, duplicateTaskReason, explainModelError, launchPrompt, toolArguments, turnReason, updateText, validateReady}
   from '../lib/protocol.ts';
 
@@ -103,7 +104,7 @@ test('a second task with an open title is detected regardless of case, spacing o
 });
 
 test('the development copy of the worker policy matches the shared policy the build stages', () => {
-  const here = new URL('.', import.meta.url).pathname;
+  const here = fileURLToPath(new URL('.', import.meta.url));
   assert.equal(readFileSync(here + '../worker.md', 'utf8'), readFileSync(here + '../../../plugin/worker-classic.md', 'utf8'),
     'hosts/pi/worker.md drifted from plugin/worker-classic.md; copy plugin/worker-classic.md over it');
 });
